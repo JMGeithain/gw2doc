@@ -57,9 +57,29 @@ dadurch kann Text auf die nächste Seite rutschen.
 ## Bauen
 
 `make` (gcc, zlib), Windows-Fassung mit `make windows` (MinGW-w64).
-`gwshape.c` liest die freien Objekte, `shpdocx.c` und `shpodt.c`
-schreiben sie. `core/` ist derselbe Quelltext wie in den FreeGEOS-Übersetzern.
 Lizenz: Apache 2.0. Enthält zlib (zlib-Lizenz).
+
+## Aufbau des Quelltextes
+
+Jede Datei beginnt mit einer „Leseanleitung“. In dieser Reihenfolge
+liest es sich am leichtesten:
+
+| Datei | Aufgabe |
+|---|---|
+| `main.c` | Kommandozeile, Windows-Fenster, Dateinamen |
+| `gwfile.c/.h` | GeoWrite-Dokument einlesen (`Read2` ab GEOS 2, `Read1` für 1.x) |
+| `geosoffs.h` | Lage der Felder in den GEOS-Strukturen, Namen wie in den GEOS-Quellen |
+| `gwshape.c/.h` | freie Zeichnungen, Bilder und Textrahmen einlesen |
+| `gwlayout.c` | verschobene Textbereiche in Ränder, Rahmen und Platzhalter umsetzen |
+| `gwimage.c` | Bitmaps und GStrings als PNG zeichnen |
+| `gwzip.c` | ZIP schreiben, Bindeglied zum Kern |
+| `core/gwexp.c/.h` | Kern: läuft durch den Text und ruft das Ausgabeformat auf |
+| `core/gwdocx.c`, `core/gwodt.c` | schreiben DOCX bzw. ODT |
+| `shpdocx.c`, `shpodt.c` | schreiben die freien Objekte |
+
+`core/` ist derselbe Quelltext wie in den FreeGEOS-Übersetzern
+[freegeos-docx-impex](https://github.com/JMGeithain/freegeos-docx-impex) und
+[freegeos-odt-impex](https://github.com/JMGeithain/freegeos-odt-impex).
 
 ## Geprüft (30.12.2026)
 

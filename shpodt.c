@@ -7,170 +7,267 @@
  * Absatz, seine Lage zaehlt ab der Seitenecke. Das Aussehen steht in
  * Vorlagen: K<n> fuer Objekte der Kopfzeile (Master Page), G<n> fuer
  * die im Text. Verlaeufe, Stricharten und Pfeilspitzen brauchen
- * zusaetzlich benannte Eintraege in office:styles (ShDefs).
+ * zusaetzlich benannte Eintraege in office:styles (PutShapeDefinitions).
  */
 
 /* Zahl mit drei Stellen hinter dem Komma */
-GWFN void Dec(double v)
+GWFN void PutDecimal(double value)
 {
-    long n;
-    if (v < 0) { v = -v; if (v >= 0.0005) Putc('-'); }
-    n = (long)(v * 1000 + 0.5);
-    Num(n / 1000);
-    n %= 1000;
-    if (n) { Putc('.'); Putc((char)('0' + n / 100)); Putc((char)('0' + n / 10 % 10)); Putc((char)('0' + n % 10)); }
-}
-GWFN void AttrDec(const char *name, double v)
-{
-    Putc(' '); Puts(name); Puts("=\""); Dec(v); Puts("pt\"");
-}
-GWFN void ShName(int part, unsigned i) { Putc(part == GW_HEADER ? 'K' : 'G'); Num(i); }
-GWFN int ShTurned(const GwShape *s) { return s->kind == GWS_TEXT && s->rot != 0; }
-
-GWFN void ShDefs(void)
-{
-    const GwShape *s;
-    int part;
-    unsigned i;
-    Puts("<draw:marker draw:name=\"Pfeil\" draw:display-name=\"Pfeil\" svg:viewBox=\"0 0 20 30\""
-         " svg:d=\"M10 0L0 30H20Z\"/>"
-         "<draw:stroke-dash draw:name=\"Strich1\" draw:style=\"rect\" draw:dots1=\"1\" draw:dots1-length=\"400%\" draw:distance=\"300%\"/>"
-         "<draw:stroke-dash draw:name=\"Strich2\" draw:style=\"rect\" draw:dots1=\"1\" draw:dots1-length=\"100%\" draw:distance=\"100%\"/>"
-         "<draw:stroke-dash draw:name=\"Strich3\" draw:style=\"rect\" draw:dots1=\"1\" draw:dots1-length=\"400%\" draw:dots2=\"1\" draw:dots2-length=\"100%\" draw:distance=\"300%\"/>"
-         "<draw:stroke-dash draw:name=\"Strich4\" draw:style=\"rect\" draw:dots1=\"1\" draw:dots1-length=\"400%\" draw:dots2=\"2\" draw:dots2-length=\"100%\" draw:distance=\"300%\"/>");
-    for (part = GW_HEADER; part <= GW_BODY; part += GW_BODY)
-        for (i = 0; (s = GwHostShape(part, i)) != 0; i++) {
-            if (s->fill != 2) continue;
-            Puts("<draw:gradient draw:name=\"V"); ShName(part, i);
-            Puts(s->grad == 3 ? "\" draw:style=\"rectangular\"" :
-                 s->grad == 4 ? "\" draw:style=\"ellipsoid\"" : "\" draw:style=\"linear\"");
-            if (s->grad >= 3) Puts(" draw:cx=\"50%\" draw:cy=\"50%\"");
-            AttrColor("draw:start-color", &s->fc);
-            AttrColor("draw:end-color", &s->fc2);
-            Puts(" draw:start-intensity=\"100%\" draw:end-intensity=\"100%\" draw:border=\"0%\"");
-            Puts(s->grad == 1 ? " draw:angle=\"90deg\"/>" : " draw:angle=\"0deg\"/>");
-        }
-}
-
-GWFN void ShStyles(int part)
-{
-    const GwShape *s;
-    unsigned i;
-    for (i = 0; (s = GwHostShape(part, i)) != 0 && !gw->err; i++) {
-        int frame = s->kind == GWS_TEXT && !ShTurned(s);
-        Puts("<style:style style:name=\""); ShName(part, i);
-        Puts("\" style:family=\"graphic\"><style:graphic-properties"
-             " style:horizontal-pos=\"from-left\" style:horizontal-rel=\"page\""
-             " style:vertical-pos=\"from-top\" style:vertical-rel=\"page\""
-             " fo:margin-left=\"0pt\" fo:margin-right=\"0pt\" fo:margin-top=\"0pt\" fo:margin-bottom=\"0pt\""
-             " style:flow-with-text=\"false\" style:number-wrapped-paragraphs=\"no-limit\"");
-        if (part == GW_HEADER) Puts(" style:wrap=\"run-through\" style:run-through=\"background\"");
-        else if (!s->wrap) Puts(" style:wrap=\"run-through\" style:run-through=\"foreground\"");
-        else Puts(" style:wrap=\"parallel\"");
-        if (frame) {
-            if (s->line) {
-                Puts(" fo:border=\""); Dec(s->lw);
-                Puts(s->dash == 0 ? "pt solid #" : s->dash == 2 ? "pt dotted #" : "pt dashed #");
-                PutColor(&s->lc); Putc('"');
-            } else Puts(" fo:border=\"none\"");
-            Puts(" draw:stroke=\"none\"");
-        } else if (s->line) {
-            Puts(s->dash ? " draw:stroke=\"dash\" draw:stroke-dash=\"Strich" : " draw:stroke=\"solid\"");
-            if (s->dash) { Num(s->dash); Putc('"'); }
-            AttrDec("svg:stroke-width", s->lw); AttrColor("svg:stroke-color", &s->lc);
-            Puts(" draw:stroke-linejoin=\"miter\"");
-            if (s->arrows & 1) { Puts(" draw:marker-start=\"Pfeil\""); AttrDec("draw:marker-start-width", 4 + 3 * s->lw); }
-            if (s->arrows & 2) { Puts(" draw:marker-end=\"Pfeil\""); AttrDec("draw:marker-end-width", 4 + 3 * s->lw); }
-        } else Puts(" draw:stroke=\"none\"");
-        if (!s->fill) Puts(frame ? " fo:background-color=\"transparent\" draw:fill=\"none\"" : " draw:fill=\"none\"");
-        else if (s->fill == 2) {
-            Puts(" draw:fill=\"gradient\" draw:fill-gradient-name=\"V"); ShName(part, i); Putc('"');
-        } else {
-            Puts(" draw:fill=\"solid\""); AttrColor("draw:fill-color", &s->fc);
-            if (frame) AttrColor("fo:background-color", &s->fc);
-            if (s->alpha < 100) { Puts(" draw:opacity=\""); Num(s->alpha); Puts("%\""); }
-        }
-        if (s->kind == GWS_TEXT) {
-            AttrDec("fo:padding-left", s->inX); AttrDec("fo:padding-right", s->inX);
-            AttrDec("fo:padding-top", s->inY); AttrDec("fo:padding-bottom", s->inY);
-            if (!frame) Puts(" draw:textarea-vertical-align=\"top\" draw:auto-grow-height=\"false\""
-                             " fo:wrap-option=\"wrap\"");
-        }
-        Puts("/></style:style>");
+    long thousandths;
+    if (value < 0) {
+        value = -value;
+        if (value >= 0.0005) PutChar('-');
+    }
+    thousandths = (long)(value * 1000 + 0.5);
+    PutNumber(thousandths / 1000);
+    thousandths %= 1000;
+    if (thousandths) {
+        PutChar('.');
+        PutChar((char)('0' + thousandths / 100));
+        PutChar((char)('0' + thousandths / 10 % 10));
+        PutChar((char)('0' + thousandths % 10));
     }
 }
 
-GWFN void ShHead(const char *tag, int part, unsigned i)
+/* Attribut mit einem Mass in Punkt */
+GWFN void PutAttrDecimal(const char *name, double points)
 {
-    Putc('<'); Puts(tag);
-    Puts(" draw:style-name=\""); ShName(part, i); Putc('"');
-    Puts(" text:anchor-type=\"paragraph\"");
-    AttrNum("draw:z-index", ++gw->shapeId);
+    PutChar(' ');
+    PutText(name);
+    PutText("=\"");
+    PutDecimal(points);
+    PutText("pt\"");
+}
+
+/* Name der Vorlage: K<n> Kopfzeile, G<n> Haupttext */
+GWFN void PutShapeStyleName(int part, unsigned index)
+{
+    PutChar(part == GW_HEADER ? 'K' : 'G');
+    PutNumber(index);
+}
+
+/* gedrehter Textrahmen? */
+GWFN int IsTurnedText(const GwShape *shape)
+{
+    return shape->kind == GWS_TEXT && shape->rotation != 0;
+}
+
+/* Pfeilspitze, Stricharten und Verlaeufe fuer office:styles */
+GWFN void PutShapeDefinitions(void)
+{
+    const GwShape *shape;
+    int part;
+    unsigned index;
+    PutText(
+        "<draw:marker draw:name=\"Pfeil\" draw:display-name=\"Pfeil\" svg:viewBox=\"0 0 20 30\""
+        " svg:d=\"M10 0L0 30H20Z\"/>"
+        "<draw:stroke-dash draw:name=\"Strich1\" draw:style=\"rect\" draw:dots1=\"1\" draw:dots1-length=\"400%\" draw:distance=\"300%\"/>"
+        "<draw:stroke-dash draw:name=\"Strich2\" draw:style=\"rect\" draw:dots1=\"1\" draw:dots1-length=\"100%\" draw:distance=\"100%\"/>"
+        "<draw:stroke-dash draw:name=\"Strich3\" draw:style=\"rect\" draw:dots1=\"1\" draw:dots1-length=\"400%\" draw:dots2=\"1\" draw:dots2-length=\"100%\" draw:distance=\"300%\"/>"
+        "<draw:stroke-dash draw:name=\"Strich4\" draw:style=\"rect\" draw:dots1=\"1\" draw:dots1-length=\"400%\" draw:dots2=\"2\" draw:dots2-length=\"100%\" draw:distance=\"300%\"/>");
+    for (part = GW_HEADER; part <= GW_BODY; part += GW_BODY)
+        for (index = 0; (shape = GwHostShape(part, index)) != 0; index++) {
+            if (shape->fill != 2) continue;
+            PutText("<draw:gradient draw:name=\"V");
+            PutShapeStyleName(part, index);
+            PutText(shape->gradient == 3   ? "\" draw:style=\"rectangular\""
+                    : shape->gradient == 4 ? "\" draw:style=\"ellipsoid\""
+                                           : "\" draw:style=\"linear\"");
+            if (shape->gradient >= 3) PutText(" draw:cx=\"50%\" draw:cy=\"50%\"");
+            PutAttrColor("draw:start-color", &shape->fillColor);
+            PutAttrColor("draw:end-color", &shape->endColor);
+            PutText(
+                " draw:start-intensity=\"100%\" draw:end-intensity=\"100%\" draw:border=\"0%\"");
+            PutText(shape->gradient == 1 ? " draw:angle=\"90deg\"/>"
+                                         : " draw:angle=\"0deg\"/>");
+        }
+}
+
+/* die Vorlagen aller Objekte eines Teils */
+GWFN void PutShapeStyles(int part)
+{
+    const GwShape *shape;
+    unsigned index;
+    for (index = 0; (shape = GwHostShape(part, index)) != 0 && !state->error; index++) {
+        int isFrame = shape->kind == GWS_TEXT && !IsTurnedText(shape);
+        PutText("<style:style style:name=\"");
+        PutShapeStyleName(part, index);
+        PutText(
+            "\" style:family=\"graphic\"><style:graphic-properties"
+            " style:horizontal-pos=\"from-left\" style:horizontal-rel=\"page\""
+            " style:vertical-pos=\"from-top\" style:vertical-rel=\"page\""
+            " fo:margin-left=\"0pt\" fo:margin-right=\"0pt\" fo:margin-top=\"0pt\" fo:margin-bottom=\"0pt\""
+            " style:flow-with-text=\"false\" style:number-wrapped-paragraphs=\"no-limit\"");
+        if (part == GW_HEADER)
+            PutText(" style:wrap=\"run-through\" style:run-through=\"background\"");
+        else if (!shape->wrap)
+            PutText(" style:wrap=\"run-through\" style:run-through=\"foreground\"");
+        else
+            PutText(" style:wrap=\"parallel\"");
+        if (isFrame) {
+            if (shape->hasLine) {
+                PutText(" fo:border=\"");
+                PutDecimal(shape->lineWidth);
+                PutText(shape->dash == 0   ? "pt solid #"
+                        : shape->dash == 2 ? "pt dotted #"
+                                           : "pt dashed #");
+                PutColor(&shape->lineColor);
+                PutChar('"');
+            } else
+                PutText(" fo:border=\"none\"");
+            PutText(" draw:stroke=\"none\"");
+        } else if (shape->hasLine) {
+            PutText(shape->dash ? " draw:stroke=\"dash\" draw:stroke-dash=\"Strich"
+                                : " draw:stroke=\"solid\"");
+            if (shape->dash) {
+                PutNumber(shape->dash);
+                PutChar('"');
+            }
+            PutAttrDecimal("svg:stroke-width", shape->lineWidth);
+            PutAttrColor("svg:stroke-color", &shape->lineColor);
+            PutText(" draw:stroke-linejoin=\"miter\"");
+            if (shape->arrows & 1) {
+                PutText(" draw:marker-start=\"Pfeil\"");
+                PutAttrDecimal("draw:marker-start-width", 4 + 3 * shape->lineWidth);
+            }
+            if (shape->arrows & 2) {
+                PutText(" draw:marker-end=\"Pfeil\"");
+                PutAttrDecimal("draw:marker-end-width", 4 + 3 * shape->lineWidth);
+            }
+        } else
+            PutText(" draw:stroke=\"none\"");
+        if (!shape->fill)
+            PutText(isFrame ? " fo:background-color=\"transparent\" draw:fill=\"none\""
+                            : " draw:fill=\"none\"");
+        else if (shape->fill == 2) {
+            PutText(" draw:fill=\"gradient\" draw:fill-gradient-name=\"V");
+            PutShapeStyleName(part, index);
+            PutChar('"');
+        } else {
+            PutText(" draw:fill=\"solid\"");
+            PutAttrColor("draw:fill-color", &shape->fillColor);
+            if (isFrame) PutAttrColor("fo:background-color", &shape->fillColor);
+            if (shape->opacity < 100) {
+                PutText(" draw:opacity=\"");
+                PutNumber(shape->opacity);
+                PutText("%\"");
+            }
+        }
+        if (shape->kind == GWS_TEXT) {
+            PutAttrDecimal("fo:padding-left", shape->insetX);
+            PutAttrDecimal("fo:padding-right", shape->insetX);
+            PutAttrDecimal("fo:padding-top", shape->insetY);
+            PutAttrDecimal("fo:padding-bottom", shape->insetY);
+            if (!isFrame)
+                PutText(
+                    " draw:textarea-vertical-align=\"top\" draw:auto-grow-height=\"false\""
+                    " fo:wrap-option=\"wrap\"");
+        }
+        PutText("/></style:style>");
+    }
+}
+
+/* Anfang eines Objekts: Vorlage, Anker, Ebene */
+GWFN void PutShapeHead(const char *tag, int part, unsigned index)
+{
+    PutChar('<');
+    PutText(tag);
+    PutText(" draw:style-name=\"");
+    PutShapeStyleName(part, index);
+    PutChar('"');
+    PutText(" text:anchor-type=\"paragraph\"");
+    PutAttrNumber("draw:z-index", ++state->shapeCount);
 }
 /* d-Angabe eines Pfades, in 1/100 Punkt ab der Ecke des Objekts */
-GWFN void ShD(const GwShape *s)
+GWFN void PutPathData(const GwShape *shape)
 {
-    int i, k, n;
-    for (i = 0; i < s->steps; i++) {
-        const GwStep *p = &s->step[i];
-        Putc(p->cmd);
-        n = p->cmd == 'Z' ? 0 : p->cmd == 'C' ? 6 : 2;
-        for (k = 0; k < n; k++) {
-            double v = (p->x[k] - (k & 1 ? s->y : s->x)) * 100;
-            if (k) Putc(' ');
-            Num((long)(v < 0 ? v - 0.5 : v + 0.5));
+    int stepNo, coordNo, coords;
+    for (stepNo = 0; stepNo < shape->stepCount; stepNo++) {
+        const GwStep *step = &shape->steps[stepNo];
+        PutChar(step->command);
+        coords = step->command == 'Z' ? 0 : step->command == 'C' ? 6 : 2;
+        for (coordNo = 0; coordNo < coords; coordNo++) {
+            double hundredths =
+                (step->coord[coordNo] - (coordNo & 1 ? shape->y : shape->x)) * 100;
+            if (coordNo) PutChar(' ');
+            PutNumber((long)(hundredths < 0 ? hundredths - 0.5 : hundredths + 0.5));
         }
     }
 }
-GWFN void BeShapes(int part, unsigned i, unsigned n)
+
+/* Objekte index bis end-1 schreiben. Gruppen loest ODT hier auf; ihre
+ * Teile behalten Lage und Reihenfolge. */
+GWFN void BeShapes(int part, unsigned index, unsigned end)
 {
-    const GwShape *s;
-    for (; i < n; i++) {
-        s = GwHostShape(part, i);
-        if (s->kind == GWS_PATH && s->steps == 2) {
-            const GwStep *p = s->step;
-            ShHead("draw:line", part, i);
-            AttrDec("svg:x1", p[0].x[0]); AttrDec("svg:y1", p[0].x[1]);
-            AttrDec("svg:x2", p[1].x[0]); AttrDec("svg:y2", p[1].x[1]);
-            Puts("><text:p/></draw:line>");
-        } else if (s->kind == GWS_PATH) {
-            ShHead("draw:path", part, i);
-            AttrDec("svg:x", s->x); AttrDec("svg:y", s->y);
-            AttrDec("svg:width", s->w); AttrDec("svg:height", s->h);
-            Puts(" svg:viewBox=\"0 0 "); Num((long)(s->w * 100 + 0.5));
-            Putc(' '); Num((long)(s->h * 100 + 0.5));
-            Puts("\" svg:d=\""); ShD(s); Puts("\"/>");
-        } else if (ShTurned(s)) {
+    const GwShape *shape;
+    for (; index < end; index++) {
+        shape = GwHostShape(part, index);
+        if (shape->kind == GWS_PATH && shape->stepCount == 2) {
+            const GwStep *steps = shape->steps;
+            PutShapeHead("draw:line", part, index);
+            PutAttrDecimal("svg:x1", steps[0].coord[0]);
+            PutAttrDecimal("svg:y1", steps[0].coord[1]);
+            PutAttrDecimal("svg:x2", steps[1].coord[0]);
+            PutAttrDecimal("svg:y2", steps[1].coord[1]);
+            PutText("><text:p/></draw:line>");
+        } else if (shape->kind == GWS_PATH) {
+            PutShapeHead("draw:path", part, index);
+            PutAttrDecimal("svg:x", shape->x);
+            PutAttrDecimal("svg:y", shape->y);
+            PutAttrDecimal("svg:width", shape->width);
+            PutAttrDecimal("svg:height", shape->height);
+            PutText(" svg:viewBox=\"0 0 ");
+            PutNumber((long)(shape->width * 100 + 0.5));
+            PutChar(' ');
+            PutNumber((long)(shape->height * 100 + 0.5));
+            PutText("\" svg:d=\"");
+            PutPathData(shape);
+            PutText("\"/>");
+        } else if (IsTurnedText(shape)) {
             /* gedreht wird um die linke obere Ecke, gegen den Uhrzeiger */
-            double a = s->rot * 3.14159265358979 / 180, cx = s->x + s->w / 2, cy = s->y + s->h / 2;
-            ShHead("draw:custom-shape", part, i);
-            AttrDec("svg:width", s->w); AttrDec("svg:height", s->h);
-            Puts(" draw:transform=\"rotate("); Dec(-a);
-            Puts(") translate("); Dec(cx - (s->w * cos(a) - s->h * sin(a)) / 2);
-            Puts("pt, "); Dec(cy - (s->w * sin(a) + s->h * cos(a)) / 2);
-            Puts("pt)\">");
-            Nested(s->text);
-            Puts("<draw:enhanced-geometry svg:viewBox=\"0 0 21600 21600\" draw:type=\"rectangle\""
-                 " draw:enhanced-path=\"M 0 0 L 21600 0 21600 21600 0 21600 0 0 Z N\"/></draw:custom-shape>");
+            double angle = shape->rotation * 3.14159265358979 / 180,
+                   centerX = shape->x + shape->width / 2,
+                   centerY = shape->y + shape->height / 2;
+            PutShapeHead("draw:custom-shape", part, index);
+            PutAttrDecimal("svg:width", shape->width);
+            PutAttrDecimal("svg:height", shape->height);
+            PutText(" draw:transform=\"rotate(");
+            PutDecimal(-angle);
+            PutText(") translate(");
+            PutDecimal(centerX -
+                       (shape->width * cos(angle) - shape->height * sin(angle)) / 2);
+            PutText("pt, ");
+            PutDecimal(centerY -
+                       (shape->width * sin(angle) + shape->height * cos(angle)) / 2);
+            PutText("pt)\">");
+            WalkFrameText(shape->textPart);
+            PutText(
+                "<draw:enhanced-geometry svg:viewBox=\"0 0 21600 21600\" draw:type=\"rectangle\""
+                " draw:enhanced-path=\"M 0 0 L 21600 0 21600 21600 0 21600 0 0 Z N\"/></draw:custom-shape>");
         } else {
-            char name[32];
-            if (s->kind == GWS_PICTURE && !ShImage(s)) continue;
-            ShHead("draw:frame", part, i);
+            char imageName[32];
+            if (shape->kind == GWS_PICTURE && !RegisterShapeImage(shape)) continue;
+            PutShapeHead("draw:frame", part, index);
             /* LibreOffice legt groesseren Zeilenabstand auch ueber die
              * erste Zeile, GeoWrite nicht: Rahmen entsprechend hoeher */
-            AttrDec("svg:x", s->x); AttrDec("svg:y", s->y - s->lead);
-            AttrDec("svg:width", s->w);
-            if (s->kind == GWS_PICTURE) {
-                AttrDec("svg:height", s->h);
-                Puts("><draw:image xlink:type=\"simple\" xlink:show=\"embed\""
-                     " xlink:actuate=\"onLoad\" xlink:href=\"");
-                BeImageName(name, gw->imageCount);
-                Puts(name); Puts("\"/></draw:frame>");
+            PutAttrDecimal("svg:x", shape->x);
+            PutAttrDecimal("svg:y", shape->y - shape->firstLineExtra);
+            PutAttrDecimal("svg:width", shape->width);
+            if (shape->kind == GWS_PICTURE) {
+                PutAttrDecimal("svg:height", shape->height);
+                PutText("><draw:image xlink:type=\"simple\" xlink:show=\"embed\""
+                        " xlink:actuate=\"onLoad\" xlink:href=\"");
+                BeImageName(imageName, state->imageCount);
+                PutText(imageName);
+                PutText("\"/></draw:frame>");
             } else {
-                AttrDec("svg:height", s->h + s->lead);
-                Puts("><draw:text-box>");
-                if (s->kind == GWS_TEXT) Nested(s->text); else Puts("<text:p/>");
-                Puts("</draw:text-box></draw:frame>");
+                PutAttrDecimal("svg:height", shape->height + shape->firstLineExtra);
+                PutText("><draw:text-box>");
+                if (shape->kind == GWS_TEXT)
+                    WalkFrameText(shape->textPart);
+                else
+                    PutText("<text:p/>");
+                PutText("</draw:text-box></draw:frame>");
             }
         }
     }

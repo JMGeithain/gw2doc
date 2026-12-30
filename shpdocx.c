@@ -10,187 +10,284 @@
  */
 #define EMU(v) ((long)((v) * 12700.0 + ((v) < 0 ? -0.5 : 0.5)))
 
-GWCONST aNs[] = " xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"";
+GWCONST drawingNs[] =
+    " xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"";
 
-GWFN void ShFill(const GwShape *s)
+/* Fuellung: keine, Farbe (auch durchscheinend) oder Verlauf */
+GWFN void PutShapeFill(const GwShape *shape)
 {
-    GwColor c;
-    if (!s->fill) { Puts("<a:noFill/>"); return; }
-    if (s->fill == 1) {
-        Puts("<a:solidFill><a:srgbClr val=\""); PutColor(&s->fc); Puts("\">");
-        if (s->alpha < 100) { Puts("<a:alpha"); AttrNum("val", s->alpha * 1000L); Puts("/>"); }
-        Puts("</a:srgbClr></a:solidFill>");
+    GwColor color;
+    if (!shape->fill) {
+        PutText("<a:noFill/>");
+        return;
+    }
+    if (shape->fill == 1) {
+        PutText("<a:solidFill><a:srgbClr val=\"");
+        PutColor(&shape->fillColor);
+        PutText("\">");
+        if (shape->opacity < 100) {
+            PutText("<a:alpha");
+            PutAttrNumber("val", shape->opacity * 1000L);
+            PutText("/>");
+        }
+        PutText("</a:srgbClr></a:solidFill>");
         return;
     }
     /* Rechteck und Ellipse zaehlen in DrawingML von innen nach aussen */
-    c = s->grad >= 3 ? s->fc2 : s->fc;
-    Puts("<a:gradFill rotWithShape=\"1\"><a:gsLst><a:gs pos=\"0\"><a:srgbClr val=\"");
-    PutColor(&c);
-    c = s->grad >= 3 ? s->fc : s->fc2;
-    Puts("\"/></a:gs><a:gs pos=\"100000\"><a:srgbClr val=\""); PutColor(&c);
-    Puts("\"/></a:gs></a:gsLst>");
-    if (s->grad >= 3) {
-        Puts(s->grad == 3 ? "<a:path path=\"rect\">" : "<a:path path=\"circle\">");
-        Puts("<a:fillToRect l=\"50000\" t=\"50000\" r=\"50000\" b=\"50000\"/></a:path>");
-    } else Puts(s->grad == 1 ? "<a:lin ang=\"0\" scaled=\"0\"/>" : "<a:lin ang=\"5400000\" scaled=\"0\"/>");
-    Puts("</a:gradFill>");
+    color = shape->gradient >= 3 ? shape->endColor : shape->fillColor;
+    PutText("<a:gradFill rotWithShape=\"1\"><a:gsLst><a:gs pos=\"0\"><a:srgbClr val=\"");
+    PutColor(&color);
+    color = shape->gradient >= 3 ? shape->fillColor : shape->endColor;
+    PutText("\"/></a:gs><a:gs pos=\"100000\"><a:srgbClr val=\"");
+    PutColor(&color);
+    PutText("\"/></a:gs></a:gsLst>");
+    if (shape->gradient >= 3) {
+        PutText(shape->gradient == 3 ? "<a:path path=\"rect\">"
+                                     : "<a:path path=\"circle\">");
+        PutText(
+            "<a:fillToRect l=\"50000\" t=\"50000\" r=\"50000\" b=\"50000\"/></a:path>");
+    } else
+        PutText(shape->gradient == 1 ? "<a:lin ang=\"0\" scaled=\"0\"/>"
+                                     : "<a:lin ang=\"5400000\" scaled=\"0\"/>");
+    PutText("</a:gradFill>");
 }
-GWFN void ShLine(const GwShape *s)
+
+/* Linie: Farbe, Breite, Strichart, Pfeilspitzen */
+GWFN void PutShapeLine(const GwShape *shape)
 {
-    static const char *const dash[] = { "", "dash", "sysDot", "dashDot", "lgDashDotDot" };
-    if (!s->line) { Puts("<a:ln><a:noFill/></a:ln>"); return; }
-    Puts("<a:ln"); AttrNum("w", EMU(s->lw));
-    Puts("><a:solidFill><a:srgbClr val=\""); PutColor(&s->lc); Puts("\"/></a:solidFill>");
-    if (s->dash) { Puts("<a:prstDash val=\""); Puts(dash[s->dash]); Puts("\"/>"); }
-    Puts("<a:miter lim=\"800000\"/>");
-    if (s->arrows & 1) Puts("<a:headEnd type=\"triangle\"/>");
-    if (s->arrows & 2) Puts("<a:tailEnd type=\"triangle\"/>");
-    Puts("</a:ln>");
+    static const char *const dashNames[] = {"", "dash", "sysDot", "dashDot",
+                                            "lgDashDotDot"};
+    if (!shape->hasLine) {
+        PutText("<a:ln><a:noFill/></a:ln>");
+        return;
+    }
+    PutText("<a:ln");
+    PutAttrNumber("w", EMU(shape->lineWidth));
+    PutText("><a:solidFill><a:srgbClr val=\"");
+    PutColor(&shape->lineColor);
+    PutText("\"/></a:solidFill>");
+    if (shape->dash) {
+        PutText("<a:prstDash val=\"");
+        PutText(dashNames[shape->dash]);
+        PutText("\"/>");
+    }
+    PutText("<a:miter lim=\"800000\"/>");
+    if (shape->arrows & 1) PutText("<a:headEnd type=\"triangle\"/>");
+    if (shape->arrows & 2) PutText("<a:tailEnd type=\"triangle\"/>");
+    PutText("</a:ln>");
 }
-GWFN void ShXfrm(const GwShape *s, double x, double y, double w, double h, int turn, int page)
+
+/* Lage und Groesse. In Gruppen zaehlt die Lage ab der Seitenecke, sonst
+ * ist sie 0, denn dann steht sie schon im Anker. */
+GWFN void PutShapeTransform(const GwShape *shape, double x, double y, double width,
+                            double height, int rotated, int inGroup)
 {
-    Puts("<a:xfrm");
-    if (turn) AttrNum("rot", (long)(s->rot * 60000));
-    if (s->kind == GWS_PATH && s->steps == 2 &&
-        (s->step[0].x[0] > s->step[1].x[0]) != (s->step[0].x[1] > s->step[1].x[1])) Puts(" flipV=\"1\"");
-    Puts("><a:off"); AttrNum("x", page ? EMU(x) : 0); AttrNum("y", page ? EMU(y) : 0);
-    Puts("/><a:ext"); AttrNum("cx", EMU(w)); AttrNum("cy", EMU(h)); Puts("/></a:xfrm>");
+    PutText("<a:xfrm");
+    if (rotated) PutAttrNumber("rot", (long)(shape->rotation * 60000));
+    if (shape->kind == GWS_PATH && shape->stepCount == 2 &&
+        (shape->steps[0].coord[0] > shape->steps[1].coord[0]) !=
+            (shape->steps[0].coord[1] > shape->steps[1].coord[1]))
+        PutText(" flipV=\"1\"");
+    PutText("><a:off");
+    PutAttrNumber("x", inGroup ? EMU(x) : 0);
+    PutAttrNumber("y", inGroup ? EMU(y) : 0);
+    PutText("/><a:ext");
+    PutAttrNumber("cx", EMU(width));
+    PutAttrNumber("cy", EMU(height));
+    PutText("/></a:xfrm>");
 }
 /* Umriss relativ zur Ecke des Objekts */
-GWFN void ShPath(const GwShape *s)
+GWFN void PutShapePath(const GwShape *shape)
 {
-    int i, k, n;
-    Puts("<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/>"
-         "<a:rect l=\"0\" t=\"0\" r=\"r\" b=\"b\"/><a:pathLst><a:path");
-    AttrNum("w", EMU(s->w) ? EMU(s->w) : 1); AttrNum("h", EMU(s->h) ? EMU(s->h) : 1);
-    Putc('>');
-    for (i = 0; i < s->steps; i++) {
-        const GwStep *p = &s->step[i];
-        const char *tag = p->cmd == 'M' ? "a:moveTo" : p->cmd == 'L' ? "a:lnTo" : "a:cubicBezTo";
-        if (p->cmd == 'Z') { Puts("<a:close/>"); continue; }
-        n = p->cmd == 'C' ? 3 : 1;
-        Putc('<'); Puts(tag); Putc('>');
-        for (k = 0; k < n; k++) {
-            Puts("<a:pt"); AttrNum("x", EMU(p->x[2 * k] - s->x)); AttrNum("y", EMU(p->x[2 * k + 1] - s->y));
-            Puts("/>");
+    int stepNo, pointNo, points;
+    PutText("<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/>"
+            "<a:rect l=\"0\" t=\"0\" r=\"r\" b=\"b\"/><a:pathLst><a:path");
+    PutAttrNumber("w", EMU(shape->width) ? EMU(shape->width) : 1);
+    PutAttrNumber("h", EMU(shape->height) ? EMU(shape->height) : 1);
+    PutChar('>');
+    for (stepNo = 0; stepNo < shape->stepCount; stepNo++) {
+        const GwStep *step = &shape->steps[stepNo];
+        const char *tagName = step->command == 'M'   ? "a:moveTo"
+                              : step->command == 'L' ? "a:lnTo"
+                                                     : "a:cubicBezTo";
+        if (step->command == 'Z') {
+            PutText("<a:close/>");
+            continue;
         }
-        Puts("</"); Puts(tag); Putc('>');
+        points = step->command == 'C' ? 3 : 1;
+        PutChar('<');
+        PutText(tagName);
+        PutChar('>');
+        for (pointNo = 0; pointNo < points; pointNo++) {
+            PutText("<a:pt");
+            PutAttrNumber("x", EMU(step->coord[2 * pointNo] - shape->x));
+            PutAttrNumber("y", EMU(step->coord[2 * pointNo + 1] - shape->y));
+            PutText("/>");
+        }
+        PutText("</");
+        PutText(tagName);
+        PutChar('>');
     }
-    Puts("</a:path></a:pathLst></a:custGeom>");
+    PutText("</a:path></a:pathLst></a:custGeom>");
 }
 
 /* Rahmen in seiner Lage; um 90 Grad gedrehter Text bekommt statt der
  * Drehung eine andere Schreibrichtung, das verstehen mehr Programme */
-GWFN int ShBox(const GwShape *s, double *x, double *y, double *w, double *h)
+GWFN int GetShapeBox(const GwShape *shape, double *x, double *y, double *width,
+                     double *height)
 {
-    int quarter = 0;
-    *x = s->x; *y = s->y; *w = s->w; *h = s->h;
-    if (s->kind != GWS_TEXT) return 0;
-    if (s->rot > 89 && s->rot < 91) quarter = 1;
-    if (s->rot > 269 && s->rot < 271) quarter = 3;
-    if (quarter) {
-        *x = s->x + (s->w - s->h) / 2; *y = s->y + (s->h - s->w) / 2;
-        *w = s->h; *h = s->w;
+    int quarterTurns = 0;
+    *x = shape->x;
+    *y = shape->y;
+    *width = shape->width;
+    *height = shape->height;
+    if (shape->kind != GWS_TEXT) return 0;
+    if (shape->rotation > 89 && shape->rotation < 91) quarterTurns = 1;
+    if (shape->rotation > 269 && shape->rotation < 271) quarterTurns = 3;
+    if (quarterTurns) {
+        *x = shape->x + (shape->width - shape->height) / 2;
+        *y = shape->y + (shape->height - shape->width) / 2;
+        *width = shape->height;
+        *height = shape->width;
     }
-    return quarter;
+    return quarterTurns;
 }
 
 /* ein Objekt ohne seinen Anker; page = Lage auf der Seite nennen */
-GWFN void ShOne(const GwShape *s, unsigned id, int page)
+GWFN void PutShape(const GwShape *shape, unsigned objectId, int inGroup)
 {
-    double x, y, w, h;
-    int q = ShBox(s, &x, &y, &w, &h);
-    if (s->kind == GWS_PICTURE) {
-        Puts("<pic:pic xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">"
-             "<pic:nvPicPr><pic:cNvPr"); AttrNum("id", id);
-        Puts(" name=\"image"); Num(gw->imageCount);
-        Puts(".png\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed=\"rId");
-        Num(100L + gw->imageCount);
-        Puts("\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr>");
-        ShXfrm(s, x, y, w, h, 0, page);
-        Puts("<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>");
+    double x, y, width, height;
+    int quarterTurns = GetShapeBox(shape, &x, &y, &width, &height);
+    if (shape->kind == GWS_PICTURE) {
+        PutText(
+            "<pic:pic xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">"
+            "<pic:nvPicPr><pic:cNvPr");
+        PutAttrNumber("id", objectId);
+        PutText(" name=\"image");
+        PutNumber(state->imageCount);
+        PutText(
+            ".png\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed=\"rId");
+        PutNumber(100L + state->imageCount);
+        PutText("\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr>");
+        PutShapeTransform(shape, x, y, width, height, 0, inGroup);
+        PutText("<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>");
         return;
     }
-    Puts("<wps:wsp>");
-    if (page) { Puts("<wps:cNvPr"); AttrNum("id", id); Puts(" name=\"Objekt "); Num(id); Puts("\"/>"); }
-    Puts(s->kind == GWS_TEXT ? "<wps:cNvSpPr txBox=\"1\"/><wps:spPr>" : "<wps:cNvSpPr/><wps:spPr>");
-    ShXfrm(s, x, y, w, h, s->kind == GWS_TEXT && s->rot && !q, page);
-    if (s->kind != GWS_PATH) Puts("<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>");
-    else if (s->steps == 2) Puts("<a:prstGeom prst=\"line\"><a:avLst/></a:prstGeom>");
-    else ShPath(s);
-    ShFill(s);
+    PutText("<wps:wsp>");
+    if (inGroup) {
+        PutText("<wps:cNvPr");
+        PutAttrNumber("id", objectId);
+        PutText(" name=\"Objekt ");
+        PutNumber(objectId);
+        PutText("\"/>");
+    }
+    PutText(shape->kind == GWS_TEXT ? "<wps:cNvSpPr txBox=\"1\"/><wps:spPr>"
+                                    : "<wps:cNvSpPr/><wps:spPr>");
+    PutShapeTransform(shape, x, y, width, height,
+                      shape->kind == GWS_TEXT && shape->rotation && !quarterTurns,
+                      inGroup);
+    if (shape->kind != GWS_PATH)
+        PutText("<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>");
+    else if (shape->stepCount == 2)
+        PutText("<a:prstGeom prst=\"line\"><a:avLst/></a:prstGeom>");
+    else
+        PutShapePath(shape);
+    PutShapeFill(shape);
     /* die Vorlage "line" laeuft von links nach rechts */
-    if (s->steps == 2 && s->step[0].x[0] > s->step[1].x[0]) {
-        GwShape t = *s;
-        t.arrows = (s->arrows & 1) << 1 | s->arrows >> 1;
-        ShLine(&t);
-    } else ShLine(s);
-    Puts("</wps:spPr>");
-    if (s->kind == GWS_TEXT) {
-        Puts("<wps:txbx><w:txbxContent>");
-        Nested(s->text);
-        Puts("</w:txbxContent></wps:txbx><wps:bodyPr rot=\"0\"");
-        Puts(q == 1 ? " vert=\"vert\"" : q == 3 ? " vert=\"vert270\"" : " vert=\"horz\"");
-        Puts(" wrap=\"square\"");
-        AttrNum("lIns", EMU(s->inX)); AttrNum("tIns", EMU(s->inY));
-        AttrNum("rIns", EMU(s->inX)); AttrNum("bIns", EMU(s->inY));
-        Puts(" anchor=\"t\"><a:noAutofit/></wps:bodyPr></wps:wsp>");
-    } else Puts("<wps:bodyPr/></wps:wsp>");
+    if (shape->stepCount == 2 && shape->steps[0].coord[0] > shape->steps[1].coord[0]) {
+        GwShape swapped = *shape;
+        swapped.arrows = (shape->arrows & 1) << 1 | shape->arrows >> 1;
+        PutShapeLine(&swapped);
+    } else
+        PutShapeLine(shape);
+    PutText("</wps:spPr>");
+    if (shape->kind == GWS_TEXT) {
+        PutText("<wps:txbx><w:txbxContent>");
+        WalkFrameText(shape->textPart);
+        PutText("</w:txbxContent></wps:txbx><wps:bodyPr rot=\"0\"");
+        PutText(quarterTurns == 1   ? " vert=\"vert\""
+                : quarterTurns == 3 ? " vert=\"vert270\""
+                                    : " vert=\"horz\"");
+        PutText(" wrap=\"square\"");
+        PutAttrNumber("lIns", EMU(shape->insetX));
+        PutAttrNumber("tIns", EMU(shape->insetY));
+        PutAttrNumber("rIns", EMU(shape->insetX));
+        PutAttrNumber("bIns", EMU(shape->insetY));
+        PutText(" anchor=\"t\"><a:noAutofit/></wps:bodyPr></wps:wsp>");
+    } else
+        PutText("<wps:bodyPr/></wps:wsp>");
 }
 
 /* Objekte i bis n-1 (mehr als eins = Gruppe) in einem Anker */
-GWFN void BeShapes(int part, unsigned i, unsigned n)
+GWFN void BeShapes(int part, unsigned index, unsigned end)
 {
-    const GwShape *s = GwHostShape(part, i), *t;
-    double x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9, x, y, w, h;
-    unsigned k, id;
-    int group = n - i > 1, picture = !group && s->kind == GWS_PICTURE;
-    for (k = i; k < n; k++) {
-        t = GwHostShape(part, k);
-        ShBox(t, &x, &y, &w, &h);
-        if (x < x0) x0 = x;
-        if (y < y0) y0 = y;
-        if (x + w > x1) x1 = x + w;
-        if (y + h > y1) y1 = y + h;
+    const GwShape *shape = GwHostShape(part, index), *member;
+    double left = 1e9, top = 1e9, right = -1e9, bottom = -1e9, x, y, width, height;
+    unsigned memberNo, objectId;
+    int isGroup = end - index > 1, isPicture = !isGroup && shape->kind == GWS_PICTURE;
+    for (memberNo = index; memberNo < end; memberNo++) {
+        member = GwHostShape(part, memberNo);
+        GetShapeBox(member, &x, &y, &width, &height);
+        if (x < left) left = x;
+        if (y < top) top = y;
+        if (x + width > right) right = x + width;
+        if (y + height > bottom) bottom = y + height;
     }
-    id = 1000 + ++gw->shapeId;
-    Puts("<w:r>");
-    if (!picture) Puts(group ? "<mc:AlternateContent><mc:Choice Requires=\"wpg\">"
-                             : "<mc:AlternateContent><mc:Choice Requires=\"wps\">");
-    Puts("<w:drawing><wp:anchor distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\" simplePos=\"0\"");
-    AttrNum("relativeHeight", 1024L * gw->shapeId);
-    AttrNum("behindDoc", part == GW_HEADER);
-    Puts(" locked=\"0\" layoutInCell=\"1\" allowOverlap=\"1\"><wp:simplePos x=\"0\" y=\"0\"/>"
-         "<wp:positionH relativeFrom=\"page\"><wp:posOffset>");
-    Num(EMU(x0));
-    Puts("</wp:posOffset></wp:positionH><wp:positionV relativeFrom=\"page\"><wp:posOffset>");
-    Num(EMU(y0));
-    Puts("</wp:posOffset></wp:positionV><wp:extent");
-    AttrNum("cx", EMU(x1 - x0)); AttrNum("cy", EMU(y1 - y0));
-    Puts("/><wp:effectExtent l=\"0\" t=\"0\" r=\"0\" b=\"0\"/>");
-    Puts(part == GW_HEADER || !s->wrap ? "<wp:wrapNone/>" : "<wp:wrapSquare wrapText=\"bothSides\"/>");
-    Puts("<wp:docPr"); AttrNum("id", id);
-    Puts(s->kind == GWS_SPACER ? " name=\"Platzhalter " : group ? " name=\"Gruppe " : " name=\"Objekt ");
-    Num(gw->shapeId);
-    Puts("\"/><wp:cNvGraphicFramePr/><a:graphic"); Puts(aNs);
-    Puts("><a:graphicData uri=\"http://schemas.");
-    Puts(picture ? "openxmlformats.org/drawingml/2006/picture\">" :
-         group ? "microsoft.com/office/word/2010/wordprocessingGroup\">"
-               : "microsoft.com/office/word/2010/wordprocessingShape\">");
-    if (group) {
-        Puts("<wpg:wgp><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext");
-        AttrNum("cx", EMU(x1 - x0)); AttrNum("cy", EMU(y1 - y0));
-        Puts("/><a:chOff"); AttrNum("x", EMU(x0)); AttrNum("y", EMU(y0));
-        Puts("/><a:chExt"); AttrNum("cx", EMU(x1 - x0)); AttrNum("cy", EMU(y1 - y0));
-        Puts("/></a:xfrm></wpg:grpSpPr>");
+    objectId = 1000 + ++state->shapeCount;
+    PutText("<w:r>");
+    if (!isPicture)
+        PutText(isGroup ? "<mc:AlternateContent><mc:Choice Requires=\"wpg\">"
+                        : "<mc:AlternateContent><mc:Choice Requires=\"wps\">");
+    PutText(
+        "<w:drawing><wp:anchor distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\" simplePos=\"0\"");
+    PutAttrNumber("relativeHeight", 1024L * state->shapeCount);
+    PutAttrNumber("behindDoc", part == GW_HEADER);
+    PutText(
+        " locked=\"0\" layoutInCell=\"1\" allowOverlap=\"1\"><wp:simplePos x=\"0\" y=\"0\"/>"
+        "<wp:positionH relativeFrom=\"page\"><wp:posOffset>");
+    PutNumber(EMU(left));
+    PutText(
+        "</wp:posOffset></wp:positionH><wp:positionV relativeFrom=\"page\"><wp:posOffset>");
+    PutNumber(EMU(top));
+    PutText("</wp:posOffset></wp:positionV><wp:extent");
+    PutAttrNumber("cx", EMU(right - left));
+    PutAttrNumber("cy", EMU(bottom - top));
+    PutText("/><wp:effectExtent l=\"0\" t=\"0\" r=\"0\" b=\"0\"/>");
+    PutText(part == GW_HEADER || !shape->wrap
+                ? "<wp:wrapNone/>"
+                : "<wp:wrapSquare wrapText=\"bothSides\"/>");
+    PutText("<wp:docPr");
+    PutAttrNumber("id", objectId);
+    PutText(shape->kind == GWS_SPACER ? " name=\"Platzhalter "
+            : isGroup                 ? " name=\"Gruppe "
+                                      : " name=\"Objekt ");
+    PutNumber(state->shapeCount);
+    PutText("\"/><wp:cNvGraphicFramePr/><a:graphic");
+    PutText(drawingNs);
+    PutText("><a:graphicData uri=\"http://schemas.");
+    PutText(isPicture ? "openxmlformats.org/drawingml/2006/picture\">"
+            : isGroup ? "microsoft.com/office/word/2010/wordprocessingGroup\">"
+                      : "microsoft.com/office/word/2010/wordprocessingShape\">");
+    if (isGroup) {
+        PutText(
+            "<wpg:wgp><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext");
+        PutAttrNumber("cx", EMU(right - left));
+        PutAttrNumber("cy", EMU(bottom - top));
+        PutText("/><a:chOff");
+        PutAttrNumber("x", EMU(left));
+        PutAttrNumber("y", EMU(top));
+        PutText("/><a:chExt");
+        PutAttrNumber("cx", EMU(right - left));
+        PutAttrNumber("cy", EMU(bottom - top));
+        PutText("/></a:xfrm></wpg:grpSpPr>");
     }
-    for (k = i; k < n; k++) {
-        t = GwHostShape(part, k);
-        if (t->kind == GWS_PICTURE && !ShImage(t)) continue;
-        ShOne(t, group ? 1000 + ++gw->shapeId : id, group);
+    for (memberNo = index; memberNo < end; memberNo++) {
+        member = GwHostShape(part, memberNo);
+        if (member->kind == GWS_PICTURE && !RegisterShapeImage(member)) continue;
+        PutShape(member, isGroup ? 1000 + ++state->shapeCount : objectId, isGroup);
     }
-    if (group) Puts("</wpg:wgp>");
-    Puts("</a:graphicData></a:graphic></wp:anchor></w:drawing>");
-    if (!picture) Puts("</mc:Choice><mc:Fallback/></mc:AlternateContent>");
-    Puts("</w:r>");
+    if (isGroup) PutText("</wpg:wgp>");
+    PutText("</a:graphicData></a:graphic></wp:anchor></w:drawing>");
+    if (!isPicture) PutText("</mc:Choice><mc:Fallback/></mc:AlternateContent>");
+    PutText("</w:r>");
 }

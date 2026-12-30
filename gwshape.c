@@ -27,777 +27,823 @@
  * Klasse darin (Wort 1) */
 #define LIB_GROBJ 0x3003
 #define LIB_WRITE 0x6000
-enum { G_RECT = 7, G_RRECT, G_ELLIPSE, G_LINE, G_ARC, G_GSTRING, G_GROUP,
-       G_BITMAP = 16, G_SPLINE = 18, G_TEXT = 20, G_TEXTLAST = 22,
-       W_WRAPFRAME = 7 };
+enum {
+    G_RECT = 7,
+    G_RRECT,
+    G_ELLIPSE,
+    G_LINE,
+    G_ARC,
+    G_GSTRING,
+    G_GROUP,
+    G_BITMAP = 16,
+    G_SPLINE = 18,
+    G_TEXT = 20,
+    G_TEXTLAST = 22,
+    W_WRAPFRAME = 7
+};
 
 typedef struct {
-    Doc *d;
-    Mem area, line;             /* Tabellen der Flaechen- und Linienattribute */
-    int part;                   /* GW_HEADER oder GW_BODY */
-    int group, groups;          /* laufende Gruppe, Zaehler */
-    int page;                   /* Seite der Gruppe */
-    unsigned long guard;        /* gegen Ringe in beschaedigten Dateien */
-} ShCtx;
+    Doc *doc;
+    Mem areaAttrs, lineAttrs; /* Tabellen der Flaechen- und Linienattribute */
+    int part;                 /* GW_HEADER oder GW_BODY */
+    int group, groupCount;    /* laufende Gruppe, Zaehler */
+    int page;                 /* Seite der Gruppe */
+    unsigned long loopGuard;  /* gegen Ringe in beschaedigten Dateien */
+} ShapeReader;
 
 /* r = a gefolgt von b (Zeilenvektoren wie in GEOS) */
-static void MatMul(double *r, const double *a, const double *b)
+static void MatrixProduct(double *result, const double *first, const double *second)
 {
-    double t[6];
-    t[0] = a[0] * b[0] + a[1] * b[2];
-    t[1] = a[0] * b[1] + a[1] * b[3];
-    t[2] = a[2] * b[0] + a[3] * b[2];
-    t[3] = a[2] * b[1] + a[3] * b[3];
-    t[4] = a[4] * b[0] + a[5] * b[2] + b[4];
-    t[5] = a[4] * b[1] + a[5] * b[3] + b[5];
-    memcpy(r, t, sizeof t);
-}
-static void MatPt(const double *m, double *x, double *y)
-{
-    double a = *x * m[0] + *y * m[2] + m[4];
-    *y = *x * m[1] + *y * m[3] + m[5];
-    *x = a;
+    double temp[6];
+    temp[0] = first[0] * second[0] + first[1] * second[2];
+    temp[1] = first[0] * second[1] + first[1] * second[3];
+    temp[2] = first[2] * second[0] + first[3] * second[2];
+    temp[3] = first[2] * second[1] + first[3] * second[3];
+    temp[4] = first[4] * second[0] + first[5] * second[2] + second[4];
+    temp[5] = first[4] * second[1] + first[5] * second[3] + second[5];
+    memcpy(result, temp, sizeof temp);
 }
 
-static GwShape *NewShape(ShCtx *c, int kind)
+/* Punkt mit einer Matrix umrechnen */
+static void TransformXY(const double *matrix, double *x, double *y)
 {
-    ShapeList *l = &c->d->shape[c->part == GW_BODY];
-    GwShape *s;
-    l->s = Grow(l->s, &l->cap, l->n + 1, sizeof *s);
-    s = &l->s[l->n++];
-    memset(s, 0, sizeof *s);
-    s->kind = kind;
-    s->group = c->group;
-    s->alpha = 100;
-    s->gr = GW_NONE;
-    return s;
+    double newX = *x * matrix[0] + *y * matrix[2] + matrix[4];
+    *y = *x * matrix[1] + *y * matrix[3] + matrix[5];
+    *x = newX;
+}
+
+/* neues, leeres Objekt am Ende der Liste (gilt bis zum naechsten Aufruf) */
+static GwShape *NewShape(ShapeReader *reader, int kind)
+{
+    ShapeList *list = &reader->doc->shapes[reader->part == GW_BODY];
+    GwShape *shape;
+    list->shapes =
+        GrowArray(list->shapes, &list->capacity, list->count + 1, sizeof *shape);
+    shape = &list->shapes[list->count++];
+    memset(shape, 0, sizeof *shape);
+    shape->kind = kind;
+    shape->group = reader->group;
+    shape->opacity = 100;
+    shape->graphicToken = GW_NONE;
+    return shape;
 }
 
 /* ---- Umrisse ---- */
 
-static void Step(GwShape *s, char cmd, double a, double b, double c,
-                 double d, double e, double f)
+/* Schritt an einen Umriss haengen. Die Kapazitaet waechst mit den
+ * Zweierpotenzen, darum muss sie nicht gespeichert werden. */
+static void AddStep(GwShape *shape, char command, double x1, double y1, double x2,
+                    double y2, double x3, double y3)
 {
-    size_t cap = (size_t)s->steps;
-    GwStep *p;
-    if (!(s->steps & (s->steps - 1)) || !s->steps) {    /* 1, 2, 4, 8 ... */
-        cap = s->steps ? (size_t)s->steps * 2 : 1;
-        p = realloc(s->step, cap * sizeof *p);
-        if (!p) { fputs("Zu wenig Speicher.\n", stderr); exit(3); }
-        s->step = p;
+    size_t capacity = (size_t)shape->stepCount;
+    GwStep *step;
+    if (!(shape->stepCount & (shape->stepCount - 1)) ||
+        !shape->stepCount) { /* 1, 2, 4, 8 ... */
+        capacity = shape->stepCount ? (size_t)shape->stepCount * 2 : 1;
+        step = realloc(shape->steps, capacity * sizeof *step);
+        if (!step) {
+            fputs("Zu wenig Speicher.\n", stderr);
+            exit(3);
+        }
+        shape->steps = step;
     }
-    p = &s->step[s->steps++];
-    p->cmd = cmd;
-    p->x[0] = a; p->x[1] = b; p->x[2] = c; p->x[3] = d; p->x[4] = e; p->x[5] = f;
+    step = &shape->steps[shape->stepCount++];
+    step->command = command;
+    step->coord[0] = x1;
+    step->coord[1] = y1;
+    step->coord[2] = x2;
+    step->coord[3] = y2;
+    step->coord[4] = x3;
+    step->coord[5] = y3;
 }
-#define MOVE(x, y) Step(s, 'M', x, y, 0, 0, 0, 0)
-#define LINE(x, y) Step(s, 'L', x, y, 0, 0, 0, 0)
-#define SHUT()     Step(s, 'Z', 0, 0, 0, 0, 0, 0)
+
+/* Kurzformen: Umriss beginnen, Linie ziehen, schliessen */
+static void StartAt(GwShape *s, double x, double y) { AddStep(s, 'M', x, y, 0, 0, 0, 0); }
+static void LineTo(GwShape *s, double x, double y) { AddStep(s, 'L', x, y, 0, 0, 0, 0); }
+static void ClosePath(GwShape *s) { AddStep(s, 'Z', 0, 0, 0, 0, 0, 0); }
 
 /* Ellipsenbogen um (cx,cy) von Winkel a bis b (Bogenmass), in Stuecken
  * von hoechstens 90 Grad als Bezierkurven */
-static void ArcTo(GwShape *s, double cx, double cy, double rx, double ry, double a, double b)
+static void ArcTo(GwShape *shape, double centerX, double centerY, double radiusX,
+                  double radiusY, double angle, double endAngle)
 {
-    int n = (int)ceil(fabs(b - a) / (PI / 2) - 1e-6), i;
-    double k, d;
-    if (n < 1) return;
-    d = (b - a) / n;
-    k = 4.0 / 3 * tan(d / 4);
-    for (i = 0; i < n; i++, a += d)
-        Step(s, 'C', cx + rx * (cos(a) - k * sin(a)), cy + ry * (sin(a) + k * cos(a)),
-             cx + rx * (cos(a + d) + k * sin(a + d)), cy + ry * (sin(a + d) - k * cos(a + d)),
-             cx + rx * cos(a + d), cy + ry * sin(a + d));
+    int pieces = (int)ceil(fabs(endAngle - angle) / (PI / 2) - 1e-6), pieceNo;
+    double handle, delta;
+    if (pieces < 1) return;
+    delta = (endAngle - angle) / pieces;
+    handle = 4.0 / 3 * tan(delta / 4);
+    for (pieceNo = 0; pieceNo < pieces; pieceNo++, angle += delta)
+        AddStep(shape, 'C', centerX + radiusX * (cos(angle) - handle * sin(angle)),
+                centerY + radiusY * (sin(angle) + handle * cos(angle)),
+                centerX + radiusX * (cos(angle + delta) + handle * sin(angle + delta)),
+                centerY + radiusY * (sin(angle + delta) - handle * cos(angle + delta)),
+                centerX + radiusX * cos(angle + delta),
+                centerY + radiusY * sin(angle + delta));
 }
-static void RectPath(GwShape *s, double w, double h, double r)
+
+/* Rechteck, bei radius > 0 mit runden Ecken. halfWidth und halfHeight
+ * kommen als ganze Breite und Hoehe und werden hier halbiert. */
+static void RectPath(GwShape *shape, double halfWidth, double halfHeight, double radius)
 {
-    w = fabs(w) / 2; h = fabs(h) / 2;
-    if (r > w) r = w;
-    if (r > h) r = h;
-    if (r < 0.01) {
-        MOVE(-w, -h); LINE(w, -h); LINE(w, h); LINE(-w, h);
+    halfWidth = fabs(halfWidth) / 2;
+    halfHeight = fabs(halfHeight) / 2;
+    if (radius > halfWidth) radius = halfWidth;
+    if (radius > halfHeight) radius = halfHeight;
+    if (radius < 0.01) {
+        StartAt(shape, -halfWidth, -halfHeight);
+        LineTo(shape, halfWidth, -halfHeight);
+        LineTo(shape, halfWidth, halfHeight);
+        LineTo(shape, -halfWidth, halfHeight);
     } else {
-        MOVE(r - w, -h);
-        LINE(w - r, -h); ArcTo(s, w - r, r - h, r, r, -PI / 2, 0);
-        LINE(w, h - r);  ArcTo(s, w - r, h - r, r, r, 0, PI / 2);
-        LINE(r - w, h);  ArcTo(s, r - w, h - r, r, r, PI / 2, PI);
-        LINE(-w, r - h); ArcTo(s, r - w, r - h, r, r, PI, PI * 1.5);
+        StartAt(shape, radius - halfWidth, -halfHeight);
+        LineTo(shape, halfWidth - radius, -halfHeight);
+        ArcTo(shape, halfWidth - radius, radius - halfHeight, radius, radius, -PI / 2, 0);
+        LineTo(shape, halfWidth, halfHeight - radius);
+        ArcTo(shape, halfWidth - radius, halfHeight - radius, radius, radius, 0, PI / 2);
+        LineTo(shape, radius - halfWidth, halfHeight);
+        ArcTo(shape, radius - halfWidth, halfHeight - radius, radius, radius, PI / 2, PI);
+        LineTo(shape, -halfWidth, radius - halfHeight);
+        ArcTo(shape, radius - halfWidth, radius - halfHeight, radius, radius, PI,
+              PI * 1.5);
     }
-    SHUT();
+    ClosePath(shape);
 }
 /* Bogen; das Objekt fuellt genau das Rechteck, das der Bogen (beim
  * Tortenstueck samt Mitte) braucht. type: 0 offen, 1 Sehne, 2 Torte */
-static void ArcPath(GwShape *s, double w, double h, int type, double a, double b)
+static void ArcPath(GwShape *shape, double width, double height, int closeType,
+                    double startAngle, double endAngle)
 {
-    double x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9, e, sx, sy;
-    int i, n;
-    a = fmod(a, 360); b = fmod(b, 360);
-    if (b <= a) b += 360;
-    n = (int)ceil(b - a);
-    for (i = 0; i <= n + 1; i++) {      /* Grenzen aus Punkten je Grad */
+    double left = 1e9, top = 1e9, right = -1e9, bottom = -1e9, angle, scaleX, scaleY,
+           centerX, centerY;
+    int index, degrees;
+    startAngle = fmod(startAngle, 360);
+    endAngle = fmod(endAngle, 360);
+    if (endAngle <= startAngle) endAngle += 360;
+    degrees = (int)ceil(endAngle - startAngle);
+    for (index = 0; index <= degrees + 1; index++) { /* Grenzen aus Punkten je Grad */
         double x, y;
-        e = i > n ? 0 : a + (b - a) * i / n;
-        x = i > n ? 0 : cos(e * PI / 180); y = i > n ? 0 : -sin(e * PI / 180);
-        if (i > n && type != 2) break;
-        if (x < x0) x0 = x;
-        if (x > x1) x1 = x;
-        if (y < y0) y0 = y;
-        if (y > y1) y1 = y;
+        angle =
+            index > degrees ? 0 : startAngle + (endAngle - startAngle) * index / degrees;
+        x = index > degrees ? 0 : cos(angle * PI / 180);
+        y = index > degrees ? 0 : -sin(angle * PI / 180);
+        if (index > degrees && closeType != 2) break;
+        if (x < left) left = x;
+        if (x > right) right = x;
+        if (y < top) top = y;
+        if (y > bottom) bottom = y;
     }
-    sx = x1 - x0 > 1e-6 ? w / (x1 - x0) : 0;
-    sy = y1 - y0 > 1e-6 ? h / (y1 - y0) : 0;
-#define AX (-(x0 + x1) / 2 * sx)
-#define AY (-(y0 + y1) / 2 * sy)
-    MOVE(AX + sx * cos(a * PI / 180), AY - sy * sin(a * PI / 180));
-    ArcTo(s, AX, AY, sx, sy, -a * PI / 180, -b * PI / 180);
-    if (type == 2) LINE(AX, AY);
-    if (type) SHUT();
-#undef AX
-#undef AY
+    scaleX = right - left > 1e-6 ? width / (right - left) : 0;
+    scaleY = bottom - top > 1e-6 ? height / (bottom - top) : 0;
+    centerX = -(left + right) / 2 * scaleX;
+    centerY = -(top + bottom) / 2 * scaleY;
+    StartAt(shape, centerX + scaleX * cos(startAngle * PI / 180),
+            centerY - scaleY * sin(startAngle * PI / 180));
+    ArcTo(shape, centerX, centerY, scaleX, scaleY, -startAngle * PI / 180,
+          -endAngle * PI / 180);
+    if (closeType == 2) LineTo(shape, centerX, centerY);
+    if (closeType) ClosePath(shape);
 }
 
 /* Kurve aus der Spline-Bibliothek: Folge aus Ankerpunkten, dazwischen
  * wahlweise "naechster" und "voriger" Stuetzpunkt. Fehlt einer, gilt
  * der Ankerpunkt selbst. Lage ab der linken oberen Ecke. */
-static void SplinePath(ShCtx *c, GwShape *s, Mem block, Mem o, double w, double h)
+static void SplinePath(ShapeReader *reader, GwShape *shape, Mem block, Mem spline,
+                       double width, double height)
 {
-    unsigned v = W(o, 4), state = B(o, v + 0x11), i, n;
-    double bw = SW(o, v + 4) - SW(o, v), bh = SW(o, v + 6) - SW(o, v + 2);
-    double sx, sy, ax = 0, ay = 0, nx = 0, ny = 0, px = 0, py = 0;
-    double fx = 0, fy = 0, qx = 0, qy = 0;
-    int have = 0, hasPrev = 0, firstPrev = 0;
-    Mem a = block;
-    i = W(o, v + 0x13);                 /* VSI_lmemBlock */
-    if (i) a = VMBlock(&c->d->f, i & 0xf000 ? (i & 0xfff) * 12 + 0x20 : i);
-    a = Chunk(a, W(o, v + 0x15));
-    n = ArrayCount(a);
-    if (bw <= 0) bw = 1;
-    if (bh <= 0) bh = 1;
-    sx = w / bw; sy = h / bh;
-    for (i = 0; i < n; i++) {
-        Mem p = ArrayElem(a, i);
+    unsigned visPart = GetWord(spline, OBJ_part),
+             flags = GetByte(spline, visPart + VSI_state), index, count;
+    double boundsWidth =
+               GetSigned(spline, visPart + OBJ_part) - GetSigned(spline, visPart),
+           boundsHeight = GetSigned(spline, visPart + 6) - GetSigned(spline, visPart + 2);
+    double scaleX, scaleY, anchorX = 0, anchorY = 0, nextX = 0, nextY = 0, prevX = 0,
+                           prevY = 0;
+    double firstX = 0, firstY = 0, firstPrevX = 0, firstPrevY = 0;
+    int started = 0, hasPrev = 0, hasFirstPrev = 0;
+    Mem points = block;
+    index = GetWord(spline, visPart + VSI_lmemBlock); /* VSI_lmemBlock */
+    if (index)
+        points = GetVMBlock(&reader->doc->file,
+                            index & 0xf000 ? (index & 0xfff) * 12 + 0x20 : index);
+    points = GetChunk(points, GetWord(spline, visPart + VSI_points));
+    count = ArrayCount(points);
+    if (boundsWidth <= 0) boundsWidth = 1;
+    if (boundsHeight <= 0) boundsHeight = 1;
+    scaleX = width / boundsWidth;
+    scaleY = height / boundsHeight;
+    for (index = 0; index < count; index++) {
+        Mem point = ArrayElem(points, index);
         double x, y;
-        unsigned info = B(p, 6);
-        if (p.n < 7) break;
-        x = (SW(p, 1) + B(p, 0) / 256.0 - bw / 2) * sx;
-        y = (SW(p, 4) + B(p, 3) / 256.0 - bh / 2) * sy;
-        if (info & 0x80) {
-            if (info & 0x10) { px = x; py = y; hasPrev = 1; } else { nx = x; ny = y; }
+        unsigned info = GetByte(point, SPS_info);
+        if (point.size < SPS_SIZE) break;
+        x = (GetSigned(point, SPS_x) + GetByte(point, SPS_xFrac) / 256.0 -
+             boundsWidth / 2) *
+            scaleX;
+        y = (GetSigned(point, SPS_y) + GetByte(point, SPS_yFrac) / 256.0 -
+             boundsHeight / 2) *
+            scaleY;
+        if (info & PIF_CONTROL) {
+            if (info & PIF_PREV) {
+                prevX = x;
+                prevY = y;
+                hasPrev = 1;
+            } else {
+                nextX = x;
+                nextY = y;
+            }
             continue;
         }
-        if (!hasPrev) { px = x; py = y; }
-        if (!have) { MOVE(x, y); fx = x; fy = y; qx = px; qy = py; firstPrev = hasPrev; }
-        else if (nx == ax && ny == ay && !hasPrev) LINE(x, y);
-        else Step(s, 'C', nx, ny, px, py, x, y);
-        have = 1; hasPrev = 0;
-        ax = nx = x; ay = ny = y;
+        if (!hasPrev) {
+            prevX = x;
+            prevY = y;
+        }
+        if (!started) {
+            StartAt(shape, x, y);
+            firstX = x;
+            firstY = y;
+            firstPrevX = prevX;
+            firstPrevY = prevY;
+            hasFirstPrev = hasPrev;
+        } else if (nextX == anchorX && nextY == anchorY && !hasPrev)
+            LineTo(shape, x, y);
+        else
+            AddStep(shape, 'C', nextX, nextY, prevX, prevY, x, y);
+        started = 1;
+        hasPrev = 0;
+        anchorX = nextX = x;
+        anchorY = nextY = y;
     }
-    if (have && (state & 0x40)) {       /* SS_CLOSED */
-        if (hasPrev) { qx = px; qy = py; firstPrev = 1; }
-        if (nx != ax || ny != ay || firstPrev) Step(s, 'C', nx, ny, qx, qy, fx, fy);
-        SHUT();
+    if (started && (flags & SS_CLOSED)) {
+        if (hasPrev) {
+            firstPrevX = prevX;
+            firstPrevY = prevY;
+            hasFirstPrev = 1;
+        }
+        if (nextX != anchorX || nextY != anchorY || hasFirstPrev)
+            AddStep(shape, 'C', nextX, nextY, firstPrevX, firstPrevY, firstX, firstY);
+        ClosePath(shape);
     }
 }
 
 /* Umriss auf die Seite bringen und seine Grenzen bestimmen */
-static double Bez(double a, double b, double c, double d, double t)
+static double BezierAt(double start, double control1, double control2, double end,
+                       double t)
 {
-    double u = 1 - t;
-    return u * u * u * a + 3 * u * u * t * b + 3 * u * t * t * c + t * t * t * d;
+    double rest = 1 - t;
+    return rest * rest * rest * start + 3 * rest * rest * t * control1 +
+           3 * rest * t * t * control2 + t * t * t * end;
 }
-static int Place(GwShape *s, const double *m)
+
+/* Umriss mit matrix auf die Seite bringen, seine Grenzen bestimmen.
+ * Rueckgabe 0 = liegt weit ausserhalb, vermutlich beschaedigt. */
+static int PlaceOnPage(GwShape *shape, const double *matrix)
 {
-    double lo[2] = {1e9, 1e9}, hi[2] = {-1e9, -1e9}, at[2] = {0, 0};
-    int i, k, j;
-    for (i = 0; i < s->steps; i++) {
-        GwStep *p = &s->step[i];
-        int n = p->cmd == 'Z' ? 0 : p->cmd == 'C' ? 3 : 1;
-        for (k = 0; k < n; k++) MatPt(m, &p->x[2 * k], &p->x[2 * k + 1]);
-        for (k = 0; k < 2 && n; k++) {
-            double e = p->x[2 * (n - 1) + k];
-            if (e < lo[k]) lo[k] = e;
-            if (e > hi[k]) hi[k] = e;
-            for (j = 1; n == 3 && j < 16; j++) {
-                double b = Bez(at[k], p->x[k], p->x[2 + k], e, j / 16.0);
-                if (b < lo[k]) lo[k] = b;
-                if (b > hi[k]) hi[k] = b;
+    double low[2] = {1e9, 1e9}, high[2] = {-1e9, -1e9}, current[2] = {0, 0};
+    int stepNo, index, sample;
+    for (stepNo = 0; stepNo < shape->stepCount; stepNo++) {
+        GwStep *step = &shape->steps[stepNo];
+        int points = step->command == 'Z' ? 0 : step->command == 'C' ? 3 : 1;
+        for (index = 0; index < points; index++)
+            TransformXY(matrix, &step->coord[2 * index], &step->coord[2 * index + 1]);
+        for (index = 0; index < 2 && points; index++) {
+            double value = step->coord[2 * (points - 1) + index];
+            if (value < low[index]) low[index] = value;
+            if (value > high[index]) high[index] = value;
+            for (sample = 1; points == 3 && sample < 16; sample++) {
+                double curve = BezierAt(current[index], step->coord[index],
+                                        step->coord[2 + index], value, sample / 16.0);
+                if (curve < low[index]) low[index] = curve;
+                if (curve > high[index]) high[index] = curve;
             }
-            at[k] = e;
+            current[index] = value;
         }
     }
-    s->x = lo[0]; s->y = lo[1];
-    s->w = hi[0] - lo[0]; s->h = hi[1] - lo[1];
-    return hi[0] >= lo[0] && fabs(lo[0]) < 20000 && fabs(hi[0]) < 20000 && s->h < 20000;
+    shape->x = low[0];
+    shape->y = low[1];
+    shape->width = high[0] - low[0];
+    shape->height = high[1] - low[1];
+    return high[0] >= low[0] && fabs(low[0]) < 20000 && fabs(high[0]) < 20000 &&
+           shape->height < 20000;
 }
 
 /* ---- Attribute ---- */
 
 /* back = Hintergrund eines Textrahmens: nur die zweite Farbe zaehlt */
-static void AreaAttr(ShCtx *c, GwShape *s, unsigned tok, int back)
+static void ReadAreaAttr(ShapeReader *reader, GwShape *shape, unsigned token,
+                         int isTextFrame)
 {
-    Mem a = ArrayElem(c->area, tok);
-    int see;
-    if (a.n < 0x11) return;
-    see = B(a, 0x10) & 1;               /* GOAAIR_TRANSPARENT */
-    s->fc.r = (gwByte)B(a, 5); s->fc.g = (gwByte)B(a, 6); s->fc.b = (gwByte)B(a, 7);
-    s->fc2.r = (gwByte)B(a, 0x0c); s->fc2.g = (gwByte)B(a, 0x0d); s->fc2.b = (gwByte)B(a, 0x0e);
-    if (back) {
-        if (!see) { s->fill = 1; s->fc = s->fc2; }
+    Mem attr = ArrayElem(reader->areaAttrs, token);
+    int transparent;
+    if (attr.size < 0x11) return;
+    transparent = GetByte(attr, GOBAAE_areaInfo) & 1; /* GOAAIR_TRANSPARENT */
+    shape->fillColor.red = (gwByte)GetByte(attr, GOBAAE_r);
+    shape->fillColor.green = (gwByte)GetByte(attr, GOBAAE_g);
+    shape->fillColor.blue = (gwByte)GetByte(attr, GOBAAE_b);
+    shape->endColor.red = (gwByte)GetByte(attr, GOBAAE_backR);
+    shape->endColor.green = (gwByte)GetByte(attr, GOBAAE_backG);
+    shape->endColor.blue = (gwByte)GetByte(attr, GOBAAE_backB);
+    if (isTextFrame) {
+        if (!transparent) {
+            shape->fill = 1;
+            shape->fillColor = shape->endColor;
+        }
         return;
     }
-    s->alpha = GwMaskPercent((gwByte)B(a, 8));
+    shape->opacity = GwMaskPercent((gwByte)GetByte(attr, GOBAAE_mask));
     /* Schraffuren und Muster: als halb gedeckte Flaeche */
-    if (B(a, 0x0a) && s->alpha) s->alpha = 50;
-    if (B(a, 0x0f) == 1 && s->alpha) {  /* GOAAET_GRADIENT */
-        s->grad = (int)B(a, 0x14);
-        s->fc2.r = (gwByte)B(a, 0x15); s->fc2.g = (gwByte)B(a, 0x16); s->fc2.b = (gwByte)B(a, 0x17);
-        s->fill = s->grad >= 1 && s->grad <= 4 ? 2 : 1;
+    if (GetByte(attr, GOBAAE_pattern) && shape->opacity) shape->opacity = 50;
+    if (GetByte(attr, GOBAAE_aaeType) == GOAAET_GRADIENT && shape->opacity) {
+        shape->gradient = (int)GetByte(attr, GOGAAE_type);
+        shape->endColor.red = (gwByte)GetByte(attr, GOGAAE_endR);
+        shape->endColor.green = (gwByte)GetByte(attr, GOGAAE_endG);
+        shape->endColor.blue = (gwByte)GetByte(attr, GOGAAE_endB);
+        shape->fill = shape->gradient >= 1 && shape->gradient <= 4 ? 2 : 1;
         return;
     }
-    if (!see && s->alpha < 100) {       /* deckender Hintergrund: mischen */
-        int p = s->alpha;
-        s->fc.r = (gwByte)((s->fc.r * p + s->fc2.r * (100 - p)) / 100);
-        s->fc.g = (gwByte)((s->fc.g * p + s->fc2.g * (100 - p)) / 100);
-        s->fc.b = (gwByte)((s->fc.b * p + s->fc2.b * (100 - p)) / 100);
-        s->alpha = 100;
+    if (!transparent && shape->opacity < 100) { /* deckender Hintergrund: mischen */
+        int percent = shape->opacity;
+        shape->fillColor.red = (gwByte)((shape->fillColor.red * percent +
+                                         shape->endColor.red * (100 - percent)) /
+                                        100);
+        shape->fillColor.green = (gwByte)((shape->fillColor.green * percent +
+                                           shape->endColor.green * (100 - percent)) /
+                                          100);
+        shape->fillColor.blue = (gwByte)((shape->fillColor.blue * percent +
+                                          shape->endColor.blue * (100 - percent)) /
+                                         100);
+        shape->opacity = 100;
     }
-    s->fill = s->alpha > 0;
+    shape->fill = shape->opacity > 0;
 }
-static void LineAttr(ShCtx *c, GwShape *s, unsigned tok, double scale)
+
+/* Linie: Farbe, Breite (mit scale gestreckt), Strichart, Pfeile */
+static void ReadLineAttr(ShapeReader *reader, GwShape *shape, unsigned token,
+                         double scale)
 {
-    Mem a = ArrayElem(c->line, tok);
-    if (a.n < 0x18 || !GwMaskPercent((gwByte)B(a, 0x0e))) return;
-    s->line = 1;
-    s->lc.r = (gwByte)B(a, 5); s->lc.g = (gwByte)B(a, 6); s->lc.b = (gwByte)B(a, 7);
-    GwBlend(&s->lc, GwMaskPercent((gwByte)B(a, 0x0e)));
-    s->lw = WWF(a, 0x0a) * scale;
-    if (s->lw < 0.25) s->lw = 0.25;     /* Haarlinie */
-    if (s->lw > 200) s->lw = 200;
-    s->dash = B(a, 0x0f) <= 4 ? (int)B(a, 0x0f) : 0;
-    s->arrows = (B(a, 0x17) & 0x80 ? 1 : 0) | (B(a, 0x17) & 0x40 ? 2 : 0);
+    Mem attr = ArrayElem(reader->lineAttrs, token);
+    if (attr.size < 0x18 || !GwMaskPercent((gwByte)GetByte(attr, GOBLAE_mask))) return;
+    shape->hasLine = 1;
+    shape->lineColor.red = (gwByte)GetByte(attr, GOBLAE_r);
+    shape->lineColor.green = (gwByte)GetByte(attr, GOBLAE_g);
+    shape->lineColor.blue = (gwByte)GetByte(attr, GOBLAE_b);
+    GwBlend(&shape->lineColor, GwMaskPercent((gwByte)GetByte(attr, GOBLAE_mask)));
+    shape->lineWidth = GetFixed(attr, GOBLAE_width) * scale;
+    if (shape->lineWidth < 0.25) shape->lineWidth = 0.25; /* Haarlinie */
+    if (shape->lineWidth > 200) shape->lineWidth = 200;
+    shape->dash = GetByte(attr, GOBLAE_style) <= 4 ? (int)GetByte(attr, GOBLAE_style) : 0;
+    shape->arrows = (GetByte(attr, GOBLAE_lineInfo) & GOLAIR_ARROW_START ? 1 : 0) |
+                    (GetByte(attr, GOBLAE_lineInfo) & GOLAIR_ARROW_END ? 2 : 0);
 }
 
 /* ---- Bild und Textrahmen ---- */
 
 /* Zeichnung mit den Massen bw x bh ab (0,0), Matrix m zur Seite: als
  * Bild von der Groesse ihres umschliessenden Rechtecks */
-static void Picture(ShCtx *c, DocGraphic *g, const double *m, double bw, double bh)
+static void AddPicture(ShapeReader *reader, DocGraphic *graphic, const double *matrix,
+                       double width, double height)
 {
-    double x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
-    GwShape *s;
-    int i;
-    for (i = 0; i < 4; i++) {
-        double x = i & 1 ? bw : 0, y = i & 2 ? bh : 0;
-        MatPt(m, &x, &y);
-        if (x < x0) x0 = x;
-        if (x > x1) x1 = x;
-        if (y < y0) y0 = y;
-        if (y > y1) y1 = y;
+    double left = 1e9, top = 1e9, right = -1e9, bottom = -1e9;
+    GwShape *shape;
+    int corner;
+    for (corner = 0; corner < 4; corner++) {
+        double x = corner & 1 ? width : 0, y = corner & 2 ? height : 0;
+        TransformXY(matrix, &x, &y);
+        if (x < left) left = x;
+        if (x > right) right = x;
+        if (y < top) top = y;
+        if (y > bottom) bottom = y;
     }
-    if (!(x1 - x0 < 5000 && y1 - y0 < 5000 && fabs(x0) < 20000)) return;
-    s = NewShape(c, GWS_PICTURE);
-    s->x = x0; s->y = y0;
-    s->w = x1 - x0 < 1 ? 1 : ceil(x1 - x0 - 0.01);
-    s->h = y1 - y0 < 1 ? 1 : ceil(y1 - y0 - 0.01);
-    MatMul(g->m, g->m, m);
-    g->m[4] -= x0; g->m[5] -= y0;
-    g->g.kind = GWG_IMAGE;
-    g->g.w = (gwWord)s->w; g->g.h = (gwWord)s->h;
-    g->alpha = 1;
-    s->gr = AddGraphic(c->d, g);
+    if (!(right - left < 5000 && bottom - top < 5000 && fabs(left) < 20000)) return;
+    shape = NewShape(reader, GWS_PICTURE);
+    shape->x = left;
+    shape->y = top;
+    shape->width = right - left < 1 ? 1 : ceil(right - left - 0.01);
+    shape->height = bottom - top < 1 ? 1 : ceil(bottom - top - 0.01);
+    MatrixProduct(graphic->matrix, graphic->matrix, matrix);
+    graphic->matrix[4] -= left;
+    graphic->matrix[5] -= top;
+    graphic->info.kind = GWG_IMAGE;
+    graphic->info.width = (gwWord)shape->width;
+    graphic->info.height = (gwWord)shape->height;
+    graphic->transparent = 1;
+    shape->graphicToken = AddGraphic(reader->doc, graphic);
 }
 
 /* Schrift und Absatz mitvergroessern, wenn der Rahmen gestreckt ist */
-static void ScaleText(Doc *d, DocPart *p, double f)
+static void ScaleText(Doc *doc, DocPart *docPart, double factor)
 {
-    size_t i;
-    for (i = 0; i < p->runs; i++) {
-        GwChar c = d->ch[p->run[i].ch];
-        GwPara a = d->pa[p->run[i].pa];
-        int k;
-        c.halfPoints = (gwWord)(c.halfPoints * f + 0.5);
-        if (!c.halfPoints) c.halfPoints = 1;
-        c.spacing = (int)(c.spacing * f);
-        a.left = (gwWord)(a.left * f); a.right = (gwWord)(a.right * f);
-        a.first = (gwWord)(a.first * f); a.leading = (gwWord)(a.leading * f);
-        a.top = (gwWord)(a.top * f); a.bottom = (gwWord)(a.bottom * f);
-        for (k = 0; k < a.tabCount; k++) a.tabs[k].pos = (gwWord)(a.tabs[k].pos * f);
-        p->run[i].ch = AddChar(d, &c);
-        p->run[i].pa = AddPara(d, &a);
+    size_t runNo;
+    for (runNo = 0; runNo < docPart->runCount; runNo++) {
+        GwChar charFormat = doc->charFormats[docPart->runs[runNo].charToken];
+        GwPara paraFormat = doc->paraFormats[docPart->runs[runNo].paraToken];
+        int tabNo;
+        charFormat.halfPoints = (gwWord)(charFormat.halfPoints * factor + 0.5);
+        if (!charFormat.halfPoints) charFormat.halfPoints = 1;
+        charFormat.spacing = (int)(charFormat.spacing * factor);
+        paraFormat.leftMargin = (gwWord)(paraFormat.leftMargin * factor);
+        paraFormat.rightMargin = (gwWord)(paraFormat.rightMargin * factor);
+        paraFormat.firstLine = (gwWord)(paraFormat.firstLine * factor);
+        paraFormat.lineHeight = (gwWord)(paraFormat.lineHeight * factor);
+        paraFormat.spaceAbove = (gwWord)(paraFormat.spaceAbove * factor);
+        paraFormat.spaceBelow = (gwWord)(paraFormat.spaceBelow * factor);
+        for (tabNo = 0; tabNo < paraFormat.tabCount; tabNo++)
+            paraFormat.tabs[tabNo].position =
+                (gwWord)(paraFormat.tabs[tabNo].position * factor);
+        docPart->runs[runNo].charToken = AddChar(doc, &charFormat);
+        docPart->runs[runNo].paraToken = AddPara(doc, &paraFormat);
     }
 }
 /* Rahmen ohne sichtbaren Rand etwas groesser machen: Die Schriften am
  * PC laufen leicht anders, und ein Rahmen fester Groesse schneidet ab,
  * was nicht hineinpasst. Steht jeder Absatz auf einer einzigen Zeile,
  * soll er das auch bleiben, darum dann deutlich breiter. */
-static void Loosen(Doc *d, GwShape *s, int wrap)
+static void LoosenFrame(Doc *doc, GwShape *shape, int wraps)
 {
-    const DocPart *p = &d->part[s->text];
-    double need = 0, big = 0, low = 1e9, dw = 0, dh, dx, a = s->rot * PI / 180;
-    int just;
-    size_t i, k;
-    if (s->fill || s->line || !p->runs) return;
-    for (i = 0; i < p->runs; i++) {     /* Hoehe, wenn nichts umbricht */
-        double pt = d->ch[p->run[i].ch].halfPoints * 0.55 *
-                    d->pa[p->run[i].pa].lineSpacing / 256;
-        if (pt > big) big = pt;
-        for (k = 0; k < p->run[i].len; k++) {
-            char c = p->text[p->run[i].pos + k];
-            if (c != '\r' && c != '\n') continue;
-            need += big; if (big < low) low = big;
-            big = k + 1 < p->run[i].len ? pt : 0;
+    const DocPart *docPart = &doc->parts[shape->textPart];
+    double neededHeight = 0, lineHeight = 0, lowestLine = 1e9, extraWidth = 0,
+           extraHeight, shiftX, angle = shape->rotation * PI / 180;
+    int justify;
+    size_t runNo, charNo;
+    if (shape->fill || shape->hasLine || !docPart->runCount) return;
+    for (runNo = 0; runNo < docPart->runCount;
+         runNo++) { /* Hoehe, wenn nichts umbricht */
+        double runHeight =
+            doc->charFormats[docPart->runs[runNo].charToken].halfPoints * 0.55 *
+            doc->paraFormats[docPart->runs[runNo].paraToken].lineSpacing / 256;
+        if (runHeight > lineHeight) lineHeight = runHeight;
+        for (charNo = 0; charNo < docPart->runs[runNo].length; charNo++) {
+            char ch = docPart->text[docPart->runs[runNo].start + charNo];
+            if (ch != '\r' && ch != '\n') continue;
+            neededHeight += lineHeight;
+            if (lineHeight < lowestLine) lowestLine = lineHeight;
+            lineHeight = charNo + 1 < docPart->runs[runNo].length ? runHeight : 0;
         }
     }
-    need += big; if (big && big < low) low = big;
-    if (s->h < need + 0.65 * low) dw = s->w * 0.15;
-    dh = wrap ? 0 : s->h * 0.15 + low * 0.5;
-    if (wrap) dw = 0;
+    neededHeight += lineHeight;
+    if (lineHeight && lineHeight < lowestLine) lowestLine = lineHeight;
+    if (shape->height < neededHeight + 0.65 * lowestLine)
+        extraWidth = shape->width * 0.15;
+    extraHeight = wraps ? 0 : shape->height * 0.15 + lowestLine * 0.5;
+    if (wraps) extraWidth = 0;
     /* nicht ueber den Papierrand: LibreOffice schoebe den Rahmen fort */
-    if (s->rot == 0 && s->x + s->w + dw > d->page.w) dw = d->page.w - s->x - s->w;
-    if (dw < 0) dw = 0;
-    just = d->pa[p->run[0].pa].just;
-    dx = just == 1 ? -dw / 2 : just == 2 ? 0 : dw / 2;
+    if (shape->rotation == 0 && shape->x + shape->width + extraWidth > doc->page.width)
+        extraWidth = doc->page.width - shape->x - shape->width;
+    if (extraWidth < 0) extraWidth = 0;
+    justify = doc->paraFormats[docPart->runs[0].paraToken].justify;
+    shiftX = justify == 1 ? -extraWidth / 2 : justify == 2 ? 0 : extraWidth / 2;
     /* neue Mitte; der Textanfang bleibt, wo er war */
-    s->x += dx * cos(a) - dh / 2 * sin(a) - dw / 2;
-    s->y += dx * sin(a) + dh / 2 * cos(a) - dh / 2;
-    s->w += dw; s->h += dh;
+    shape->x += shiftX * cos(angle) - extraHeight / 2 * sin(angle) - extraWidth / 2;
+    shape->y += shiftX * sin(angle) + extraHeight / 2 * cos(angle) - extraHeight / 2;
+    shape->width += extraWidth;
+    shape->height += extraHeight;
 }
-static void FirstLine(Doc *d, GwShape *s)
+
+/* Zuschlag der ersten Zeile bei groesserem Zeilenabstand ausrechnen */
+static void SetFirstLineExtra(Doc *doc, GwShape *shape)
 {
-    const DocPart *p = &d->part[s->text];
-    if (p->runs && d->pa[p->run[0].pa].lineSpacing > 256)
-        s->lead = d->ch[p->run[0].ch].halfPoints * 0.575 *
-                  (d->pa[p->run[0].pa].lineSpacing / 256.0 - 1);
+    const DocPart *docPart = &doc->parts[shape->textPart];
+    if (docPart->runCount &&
+        doc->paraFormats[docPart->runs[0].paraToken].lineSpacing > 256)
+        shape->firstLineExtra =
+            doc->charFormats[docPart->runs[0].charToken].halfPoints * 0.575 *
+            (doc->paraFormats[docPart->runs[0].paraToken].lineSpacing / 256.0 - 1);
 }
-static void TextFrame(ShCtx *c, Mem g, unsigned go, Mem block, Mem o, unsigned chunk,
-                      const double *m, double w, double h)
+
+/* Textrahmen: Text des Schuetzlings in einen eigenen Teil lesen, Lage
+ * und Drehung aus der Matrix ableiten */
+static void AddTextFrame(ShapeReader *reader, Mem guardian, unsigned grobjPart, Mem block,
+                         Mem textObject, unsigned textChunk, const double *matrix,
+                         double width, double height)
 {
-    Doc *d = c->d;
-    unsigned v = W(o, 4);
-    double sx = sqrt(m[0] * m[0] + m[1] * m[1]), sy = sqrt(m[2] * m[2] + m[3] * m[3]);
-    GwShape *s;
-    DocPart *p;
-    if (d->parts >= DOC_PARTS || sx < 0.01 || sy < 0.01 || sx > 100 || sy > 100) {
-        d->floating = 1;
+    Doc *doc = reader->doc;
+    unsigned visPart = GetWord(textObject, OBJ_part);
+    double scaleX = sqrt(matrix[0] * matrix[0] + matrix[1] * matrix[1]),
+           scaleY = sqrt(matrix[2] * matrix[2] + matrix[3] * matrix[3]);
+    GwShape *shape;
+    DocPart *docPart;
+    if (doc->partCount >= DOC_PARTS || scaleX < 0.01 || scaleY < 0.01 || scaleX > 100 ||
+        scaleY > 100) {
+        doc->objectsMissing = 1;
         return;
     }
-    p = &d->part[d->parts];
-    Text2(d, p, block, chunk, 0);
-    s = NewShape(c, GWS_TEXT);
-    AreaAttr(c, s, W(g, go + 0x15), 1);
-    LineAttr(c, s, W(g, go + 0x17), sqrt(sx * sy));
-    if (IsEmpty(p) && !s->fill && !s->line) {   /* leerer Rahmen */
-        c->d->shape[c->part == GW_BODY].n--;
-        free(p->text); free(p->run);
-        memset(p, 0, sizeof *p);
+    docPart = &doc->parts[doc->partCount];
+    ReadText2(doc, docPart, block, textChunk, 0);
+    shape = NewShape(reader, GWS_TEXT);
+    ReadAreaAttr(reader, shape, GetWord(guardian, grobjPart + GOI_areaAttrToken), 1);
+    ReadLineAttr(reader, shape, GetWord(guardian, grobjPart + GOI_lineAttrToken),
+                 sqrt(scaleX * scaleY));
+    if (IsEmpty(docPart) && !shape->fill && !shape->hasLine) { /* leerer Rahmen */
+        reader->doc->shapes[reader->part == GW_BODY].count--;
+        free(docPart->text);
+        free(docPart->runs);
+        memset(docPart, 0, sizeof *docPart);
         return;
     }
-    s->text = d->parts++;
-    if (fabs(sy - 1) > 0.02) ScaleText(d, p, sy);
-    w = fabs(w) * sx; h = fabs(h) * sy;
-    s->rot = atan2(m[1], m[0]) * 180 / PI;
-    if (fabs(s->rot) < 0.5) s->rot = 0;
-    if (s->rot < 0) s->rot += 360;
-    s->x = m[4] - w / 2; s->y = m[5] - h / 2;
-    s->w = w; s->h = h;
-    s->inX = B(o, v + 0x4c) * sx; s->inY = B(o, v + 0x4d) * sy;
-    FirstLine(d, s);
-    Loosen(d, s, (W(g, go + 8) & 3) == 1 || (W(g, go + 8) & 3) == 2);
+    shape->textPart = doc->partCount++;
+    if (fabs(scaleY - 1) > 0.02) ScaleText(doc, docPart, scaleY);
+    width = fabs(width) * scaleX;
+    height = fabs(height) * scaleY;
+    shape->rotation = atan2(matrix[1], matrix[0]) * 180 / PI;
+    if (fabs(shape->rotation) < 0.5) shape->rotation = 0;
+    if (shape->rotation < 0) shape->rotation += 360;
+    shape->x = matrix[4] - width / 2;
+    shape->y = matrix[5] - height / 2;
+    shape->width = width;
+    shape->height = height;
+    shape->insetX = GetByte(textObject, visPart + VTI_lrMargin) * scaleX;
+    shape->insetY = GetByte(textObject, visPart + VTI_tbMargin) * scaleY;
+    SetFirstLineExtra(doc, shape);
+    LoosenFrame(doc, shape,
+                (GetWord(guardian, grobjPart + GOI_attrFlags) & 3) == 1 ||
+                    (GetWord(guardian, grobjPart + GOI_attrFlags) & 3) == 2);
 }
 
 /* ---- Objekte durchlaufen ---- */
 
 /* Verweis auf ein Objekt: Chunk und Block. Block 0x4000 = derselbe,
  * sonst Nummer des VM-Blocks in den unteren zwoelf Bits */
-static unsigned RefBlock(Mem o, unsigned at, unsigned cur)
+static unsigned GetRefBlock(Mem object, unsigned offset, unsigned currentBlock)
 {
-    unsigned h = W(o, at + 2);
-    return (h & 0xf000) == 0x4000 ? cur : h ? (h & 0xfff) * 12 + 0x20 : 0;
+    unsigned blockRef = GetWord(object, offset + 2);
+    return (blockRef & 0xf000) == 0x4000 ? currentBlock
+           : blockRef                    ? (blockRef & 0xfff) * 12 + 0x20
+                                         : 0;
 }
 
-static void Objects(ShCtx *c, unsigned chunk, unsigned h, const double *up, int depth)
+static void ReadObjects(ShapeReader *reader, unsigned chunk, unsigned blockHandle,
+                        const double *parentMatrix, int depth);
+
+/* Transformation eines Objekts: Matrix (samt Mitte) und Groesse */
+static void ReadTransform(Mem transform, double *matrix, double *width, double *height)
 {
-    Doc *d = c->d;
-    while (h && !(chunk & 1)) {
-        Mem b = VMBlock(&d->f, h), o = Chunk(b, chunk), t, wb, wo;
-        unsigned g = W(o, 4), lib = W(o, 0), cls = W(o, 2), wh, wv, info = W(o, g + 8);
-        double m[6], w, ht, sc;
-        GwShape *s = 0;
-        int k;
-        if (!o.n || c->guard++ > 100000UL) return;
-        t = Chunk(b, W(o, g + 0x11));   /* GOI_normalTransform */
-        chunk = W(o, g);
-        wh = h;                         /* Block dieses Objekts */
-        h = RefBlock(o, g, wh);
-        /* nicht druckende Hinweise und gesperrte auslassen */
-        if ((info & 8) || (W(o, g + 0x0d) & 0x2003) || t.n < 44) continue;
-        for (k = 0; k < 4; k++) m[k] = WWF(t, 0x1c + 4 * k);
-        for (k = 0; k < 2; k++)
-            m[4 + k] = (double)(int)D(t, 2 + 6 * k) + W(t, 6 * k) / 65536.0;
-        w = WWF(t, 0x0c); ht = WWF(t, 0x10);
-        MatMul(m, m, up);
-        sc = sqrt(fabs(m[0] * m[3] - m[1] * m[2]));
+    int index;
+    for (index = 0; index < 4; index++)
+        matrix[index] = GetFixed(transform, OT_matrix + 4 * index);
+    for (index = 0; index < 2; index++) { /* DWFixed: Bruch(2) ganz(4) */
+        size_t center = OT_centerX + 6 * (size_t)index;
+        matrix[4 + index] = (double)(int)GetDword(transform, center + 2) +
+                            GetWord(transform, center) / 65536.0;
+    }
+    *width = GetFixed(transform, OT_width);
+    *height = GetFixed(transform, OT_height);
+}
+
+/* GString-Objekt: Der GString beginnt bei "centerTrans", gemessen von
+ * der Mitte des Objekts; das Bild beginnt an dessen Ecke. */
+static void AddGString(ShapeReader *reader, Mem object, unsigned grobjPart,
+                       const double *matrix, double width, double height)
+{
+    DocGraphic graphic;
+    double local[6] = {1, 0, 0, 1, 0, 0};
+    width = fabs(width);
+    height = fabs(height);
+    memset(&graphic, 0, sizeof graphic);
+    graphic.block = GetWord(object, grobjPart + GSI_gstringBlock);
+    graphic.matrix[0] = graphic.matrix[3] = 1;
+    graphic.matrix[4] = GetFixed(object, grobjPart + GSI_centerX) + width / 2;
+    graphic.matrix[5] = GetFixed(object, grobjPart + GSI_centerY) + height / 2;
+    local[4] = -width / 2;
+    local[5] = -height / 2;
+    MatrixProduct(local, local, matrix);
+    AddPicture(reader, &graphic, local, width, height);
+}
+
+/* Bitmap-Objekt: seine Punkte auf die Groesse des Objekts strecken */
+static void AddBitmap(ShapeReader *reader, Mem ward, const double *matrix, double width,
+                      double height)
+{
+    unsigned visPart = GetWord(ward, OBJ_part);
+    DocGraphic graphic;
+    double local[6] = {1, 0, 0, 1, 0, 0};
+    double boundsWidth =
+        GetSigned(ward, visPart + VI_right) - GetSigned(ward, visPart + VI_left);
+    double boundsHeight =
+        GetSigned(ward, visPart + VI_bottom) - GetSigned(ward, visPart + VI_top);
+    if (boundsWidth < 1 || boundsHeight < 1) return;
+    memset(&graphic, 0, sizeof graphic);
+    graphic.block = GetWord(ward, visPart + VBI_mainKit);
+    graphic.isHugeBitmap = 1;
+    graphic.matrix[0] = graphic.matrix[3] = 1;
+    local[0] = width / boundsWidth;
+    local[3] = height / boundsHeight;
+    local[4] = -width / 2;
+    local[5] = -height / 2;
+    MatrixProduct(local, local, matrix);
+    AddPicture(reader, &graphic, local, boundsWidth, boundsHeight);
+}
+
+/* Umriss eines einfachen Objekts, um den Nullpunkt gelegen.
+ * Rueckgabe 0 = classNo ist keine einfache Form. */
+static GwShape *SimpleShape(ShapeReader *reader, unsigned classNo, Mem object,
+                            unsigned grobjPart, double width, double height)
+{
+    GwShape *shape;
+    if (classNo < G_RECT || classNo > G_ARC) return 0;
+    shape = NewShape(reader, GWS_PATH);
+    switch (classNo) {
+    case G_RECT: RectPath(shape, width, height, 0); break;
+    case G_RRECT:
+        RectPath(shape, width, height, GetWord(object, grobjPart + RRI_radius));
+        break;
+    case G_ELLIPSE:
+        StartAt(shape, width / 2, 0);
+        ArcTo(shape, 0, 0, width / 2, height / 2, 0, 2 * PI);
+        ClosePath(shape);
+        break;
+    case G_LINE:
+        StartAt(shape, -width / 2, -height / 2);
+        LineTo(shape, width / 2, height / 2);
+        break;
+    case G_ARC:
+        ArcPath(shape, width, height, (int)GetWord(object, grobjPart + AI_closeType),
+                GetFixed(object, grobjPart + AI_startAngle),
+                GetFixed(object, grobjPart + AI_endAngle));
+        break;
+    }
+    return shape;
+}
+
+/* Verlauf eines gespiegelten oder gedrehten Objekts: Richtung auf der
+ * Seite bestimmen, notfalls die Farben tauschen */
+static void TurnGradient(GwShape *shape, const double *matrix, double width,
+                         double height)
+{
+    double dirX, dirY;
+    if (shape->gradient == 1) {
+        dirX = matrix[0] * width;
+        dirY = matrix[1] * width;
+    } else if (shape->gradient == 2) {
+        dirX = matrix[2] * height;
+        dirY = matrix[3] * height;
+    } else
+        return;
+    shape->gradient = fabs(dirX) >= fabs(dirY) ? 1 : 2;
+    if ((shape->gradient == 1 ? dirX : dirY) < 0) {
+        GwColor oldFill = shape->fillColor;
+        shape->fillColor = shape->endColor;
+        shape->endColor = oldFill;
+    }
+}
+
+/* Alles, was aus einem Objekt oder einer Gruppe entstand (ab Nummer
+ * first), auf seine Seite setzen und das Umfliessen festlegen */
+static void FinishObject(ShapeReader *reader, size_t first, unsigned attrFlags)
+{
+    ShapeList *list = &reader->doc->shapes[reader->part == GW_BODY];
+    double pageTop = (double)reader->page * reader->doc->page.height;
+    unsigned wrapMode = attrFlags & GOAF_WRAP;
+    int stepNo, coordNo;
+    for (; first < list->count; first++) {
+        GwShape *shape = &list->shapes[first];
+        shape->page = reader->page;
+        shape->y -= pageTop;
+        for (stepNo = 0; stepNo < shape->stepCount; stepNo++)
+            for (coordNo = 1; coordNo < 6; coordNo += 2)
+                shape->steps[stepNo].coord[coordNo] -= pageTop;
+        /* duenne Linien verdraengen Text in GeoWrite kaum, in Word
+         * dagegen ganze Zeilen */
+        if (shape->width > 6 && shape->height > 6 &&
+            (shape->kind == GWS_SPACER || wrapMode == 1 || wrapMode == 2))
+            shape->wrap = 1;
+    }
+}
+
+/* Ein Objekt der Kette lesen. matrix fuehrt schon auf die Seite. */
+static void ReadObject(ShapeReader *reader, Mem object, unsigned ownBlock,
+                       const double *matrix, double width, double height, int depth)
+{
+    Doc *doc = reader->doc;
+    unsigned grobjPart = GetWord(object, OBJ_part);
+    unsigned library = GetWord(object, OBJ_library), classNo = GetWord(object, OBJ_class);
+    unsigned wardChunk = GetWord(object, grobjPart + OVGI_ward);
+    double scale = sqrt(fabs(matrix[0] * matrix[3] - matrix[1] * matrix[2]));
+    Mem wardBlock, ward;
+    GwShape *shape = 0;
+
+    if (library == LIB_WRITE && classNo == W_WRAPFRAME) {
+        shape = NewShape(reader, GWS_SPACER);
+        RectPath(shape, width, height, 0);
+    } else if (library != LIB_GROBJ)
+        return; /* Textbereiche, Kopf- und Fusszeile */
+    else if (classNo == G_GSTRING)
+        AddGString(reader, object, grobjPart, matrix, width, height);
+    else if (classNo == G_GROUP) {
+        if (depth >= 20) return;
+        if (!depth) reader->group = ++reader->groupCount;
+        ReadObjects(reader, GetWord(object, grobjPart + GI_firstChild),
+                    GetRefBlock(object, grobjPart + GI_firstChild, ownBlock), matrix,
+                    depth + 1);
+    } else if (classNo == G_BITMAP || classNo == G_SPLINE ||
+               (classNo >= G_TEXT && classNo <= G_TEXTLAST)) {
+        /* der Inhalt steckt im Schuetzling */
+        wardBlock =
+            GetVMBlock(&doc->file, GetRefBlock(object, grobjPart + OVGI_ward, ownBlock));
+        ward = GetChunk(wardBlock, wardChunk);
+        if (!ward.size) return;
+        if (classNo == G_BITMAP)
+            AddBitmap(reader, ward, matrix, width, height);
+        else if (classNo == G_SPLINE) {
+            shape = NewShape(reader, GWS_PATH);
+            SplinePath(reader, shape, wardBlock, ward, width, height);
+        } else
+            AddTextFrame(reader, object, grobjPart, wardBlock, ward, wardChunk, matrix,
+                         width, height);
+    } else if (!(shape = SimpleShape(reader, classNo, object, grobjPart, width, height)))
+        doc->objectsMissing = 1; /* unbekannte Art */
+
+    if (!shape) return;
+    if (!PlaceOnPage(shape, matrix)) {
+        free(shape->steps);
+        doc->shapes[reader->part == GW_BODY].count--;
+        return;
+    }
+    if (shape->kind != GWS_PATH) return;
+    /* offene Umrisse fuellt GEOS nicht */
+    if (shape->stepCount && shape->steps[shape->stepCount - 1].command == 'Z')
+        ReadAreaAttr(reader, shape, GetWord(object, grobjPart + GOI_areaAttrToken), 0);
+    TurnGradient(shape, matrix, width, height);
+    ReadLineAttr(reader, shape, GetWord(object, grobjPart + GOI_lineAttrToken), scale);
+}
+
+/* Eine Kette von Objekten lesen, bei Gruppen auch deren Inhalt.
+ * depth = Tiefe der Verschachtelung, 0 = direkt im Koerper. */
+static void ReadObjects(ShapeReader *reader, unsigned chunk, unsigned blockHandle,
+                        const double *parentMatrix, int depth)
+{
+    Doc *doc = reader->doc;
+    /* unterstes Bit gesetzt = Verweis zurueck zum Elternobjekt, Ende */
+    while (blockHandle && !(chunk & 1)) {
+        Mem block = GetVMBlock(&doc->file, blockHandle);
+        Mem object = GetChunk(block, chunk);
+        unsigned grobjPart = GetWord(object, OBJ_part);
+        Mem transform = GetChunk(block, GetWord(object, grobjPart + GOI_normalTransform));
+        unsigned attrFlags = GetWord(object, grobjPart + GOI_attrFlags);
+        unsigned ownBlock = blockHandle;
+        size_t first = doc->shapes[reader->part == GW_BODY].count;
+        double matrix[6], width, height;
+        if (!object.size || reader->loopGuard++ > 100000UL) return;
+        /* gleich zum naechsten weitergehen, damit "continue" genuegt */
+        chunk = GetWord(object, grobjPart + GOI_drawLink);
+        blockHandle = GetRefBlock(object, grobjPart + GOI_drawLink, ownBlock);
+        /* nicht druckende Hinweise und verborgene Objekte auslassen */
+        if ((attrFlags & GOAF_INSTRUCTION) ||
+            (GetWord(object, grobjPart + GOI_locks) & GOL_HIDDEN) ||
+            transform.size < OT_SIZE)
+            continue;
+        ReadTransform(transform, matrix, &width, &height);
+        MatrixProduct(matrix, matrix, parentMatrix);
         if (!depth) {
-            c->page = 0;
-            if (c->part == GW_BODY && m[5] > 0) c->page = (int)(m[5] / d->page.h);
-            if (c->page > 5000) continue;
-            c->group = 0;
+            reader->group = 0;
+            reader->page = 0;
+            if (reader->part == GW_BODY && matrix[5] > 0)
+                reader->page = (int)(matrix[5] / doc->page.height);
+            if (reader->page > 5000) continue;
         }
-        if (lib == LIB_WRITE && cls == W_WRAPFRAME) {
-            s = NewShape(c, GWS_SPACER);
-            RectPath(s, w, ht, 0);
-        } else if (lib == LIB_GROBJ) switch (cls) {
-        case G_RECT: s = NewShape(c, GWS_PATH); RectPath(s, w, ht, 0); break;
-        case G_RRECT: s = NewShape(c, GWS_PATH); RectPath(s, w, ht, W(o, g + 0x19)); break;
-        case G_ELLIPSE: s = NewShape(c, GWS_PATH);
-            MOVE(w / 2, 0); ArcTo(s, 0, 0, w / 2, ht / 2, 0, 2 * PI); SHUT(); break;
-        case G_LINE: s = NewShape(c, GWS_PATH);
-            MOVE(-w / 2, -ht / 2); LINE(w / 2, ht / 2); break;
-        case G_ARC: s = NewShape(c, GWS_PATH);
-            ArcPath(s, w, ht, (int)W(o, g + 0x19), WWF(o, g + 0x1b), WWF(o, g + 0x1f)); break;
-        case G_GSTRING: {
-            DocGraphic q;
-            double n[6] = {1, 0, 0, 1, 0, 0};
-            memset(&q, 0, sizeof q);
-            q.block = W(o, g + 0x19);
-            q.m[0] = q.m[3] = 1;
-            /* der GString beginnt bei centerTrans, das Rechteck bei -w/2 */
-            q.m[4] = WWF(o, g + 0x1b) + fabs(w) / 2; q.m[5] = WWF(o, g + 0x1f) + fabs(ht) / 2;
-            n[4] = -fabs(w) / 2; n[5] = -fabs(ht) / 2;
-            MatMul(n, n, m);
-            Picture(c, &q, n, fabs(w), fabs(ht));
-            break; }
-        case G_GROUP:
-            if (depth < 20) {
-                if (!depth) c->group = ++c->groups;
-                Objects(c, W(o, g + 0x19), RefBlock(o, g + 0x19, wh), m, depth + 1);
-            }
-            break;
-        case G_BITMAP: case G_SPLINE: case G_TEXT: case G_TEXT + 1: case G_TEXTLAST:
-            wb = VMBlock(&d->f, RefBlock(o, g + 0x19, wh));
-            wo = Chunk(wb, W(o, g + 0x19));
-            wv = W(wo, 4);
-            if (!wo.n) break;
-            if (cls >= G_TEXT) TextFrame(c, o, g, wb, wo, W(o, g + 0x19), m, w, ht);
-            else if (cls == G_SPLINE) {
-                s = NewShape(c, GWS_PATH);
-                SplinePath(c, s, wb, wo, w, ht);
-            } else {                    /* HugeBitmap */
-                DocGraphic q;
-                double n[6] = {1, 0, 0, 1, 0, 0};
-                double bw = SW(wo, wv + 4) - SW(wo, wv), bh = SW(wo, wv + 6) - SW(wo, wv + 2);
-                memset(&q, 0, sizeof q);
-                q.block = W(wo, wv + 0x14);
-                q.huge = 1;
-                q.m[0] = q.m[3] = 1;
-                if (bw < 1 || bh < 1) break;
-                n[0] = w / bw; n[3] = ht / bh;
-                n[4] = -w / 2; n[5] = -ht / 2;
-                MatMul(n, n, m);
-                Picture(c, &q, n, bw, bh);
-            }
-            break;
-        default: d->floating = 1;       /* unbekannte Art */
-        }
-        if (s) {
-            if (!Place(s, m)) { free(s->step); d->shape[c->part == GW_BODY].n--; continue; }
-            if (s->kind == GWS_PATH) {
-                /* offene Umrisse fuellt GEOS nicht */
-                if (s->steps && s->step[s->steps - 1].cmd == 'Z') AreaAttr(c, s, W(o, g + 0x15), 0);
-                if (s->grad == 1 || s->grad == 2) {
-                    /* gespiegelt oder gedreht: Richtung auf der Seite */
-                    double dx = s->grad == 1 ? m[0] * w : m[2] * ht;
-                    double dy = s->grad == 1 ? m[1] * w : m[3] * ht;
-                    s->grad = fabs(dx) >= fabs(dy) ? 1 : 2;
-                    if ((s->grad == 1 ? dx : dy) < 0) {
-                        GwColor t = s->fc; s->fc = s->fc2; s->fc2 = t;
-                    }
-                }
-                LineAttr(c, s, W(o, g + 0x17), sc);
-            }
-        }
-        /* Seite und Umfliessen fuer alles, was dieses Objekt ergab */
-        if (!depth) {
-            ShapeList *l = &d->shape[c->part == GW_BODY];
-            size_t i;
-            for (i = l->n; i-- > 0 && !l->s[i].page;) {
-                GwShape *q = &l->s[i];
-                int j;
-                if (q->group != c->group || (!c->group && i + 1 < l->n)) break;
-                q->page = c->page + 1;  /* +1 = schon versorgt */
-                q->y -= (double)c->page * d->page.h;
-                for (j = 0; j < q->steps; j++)
-                    for (k = 1; k < 6; k += 2) q->step[j].x[k] -= (double)c->page * d->page.h;
-                /* duenne Linien verdraengen Text in GeoWrite kaum, in
-                 * Word dagegen ganze Zeilen */
-                if (q->w > 6 && q->h > 6 &&
-                    (q->kind == GWS_SPACER || (info & 3) == 1 || (info & 3) == 2)) q->wrap = 1;
-            }
-        }
+        ReadObject(reader, object, ownBlock, matrix, width, height, depth);
+        if (!depth) FinishObject(reader, first, attrFlags);
     }
 }
 
 /* Lage in einem Bereich, der in alle Zahlen der Ausgabe passt? */
-static int Sane(double v) { return v > -30000 && v < 30000; }
+static int IsSane(double value) { return value > -30000 && value < 30000; }
 
 /* alle Objekte eines Koerpers; block enthaelt ihn als zweiten Chunk */
-static void ReadShapes(Doc *d, int part, unsigned block)
+static void ReadShapes(Doc *doc, int whichPart, unsigned bodyBlock)
 {
-    static const double one[6] = {1, 0, 0, 1, 0, 0};
-    Mem map = VMBlock(&d->f, d->f.map), b = VMBlock(&d->f, block), o;
-    ShapeList *l = &d->shape[part == GW_BODY];
-    unsigned v;
-    size_t i, n;
-    ShCtx c;
-    memset(&c, 0, sizeof c);
-    c.d = d; c.part = part;
-    c.area = VMBlock(&d->f, W(map, 0x1e)); c.area = Chunk(c.area, W(c.area, 2));
-    c.line = VMBlock(&d->f, W(map, 0x1c)); c.line = Chunk(c.line, W(c.line, 2));
-    o = Chunk(b, W(b, 2) + 2);
-    v = W(o, 4) + 0x2d;                 /* GBI_drawComp: erstes Kind */
-    if (!o.n || !d->page.h) return;
-    Objects(&c, W(o, v), RefBlock(o, v, block), one, 0);
-    for (i = n = 0; i < l->n; i++) {
-        GwShape *s = &l->s[i];
-        int k, j, ok = Sane(s->x) && Sane(s->y) && Sane(s->w) && Sane(s->h);
-        for (k = 0; k < s->steps; k++) for (j = 0; j < 6; j++) ok &= Sane(s->step[k].x[j]);
-        if (s->page) s->page--;
-        if (ok) l->s[n++] = *s; else { free(s->step); d->floating = 1; }
-    }
-    l->n = n;
-}
-
-/* nach Ankern ordnen; bei gleichem Anker bleibt die Reihenfolge */
-static void SortShapes(ShapeList *l)
-{
-    GwShape *t = malloc((l->n + 1) * sizeof *t);
-    size_t w, i, j, e, k, n = l->n;
-    if (!t) return;
-    for (w = 1; w < n; w *= 2) {        /* Mischen, von unten herauf */
-        for (k = i = 0; i < n; i += 2 * w) {
-            size_t a = i, m = i + w < n ? i + w : n;
-            e = i + 2 * w < n ? i + 2 * w : n;
-            j = m;
-            while (a < m || j < e)
-                t[k++] = j >= e || (a < m && l->s[a].anchor <= l->s[j].anchor) ? l->s[a++] : l->s[j++];
-        }
-        memcpy(l->s, t, n * sizeof *t);
-    }
-    free(t);
-}
-
-/* Abschnitt mit den meisten Zeichen. Der erste zaehlt nur als
- * Deckblatt, wenn er hoechstens eine Seite und kaum Text hat. */
-static unsigned MainSection(Mem article)
-{
-    Mem a = Chunk(article, W(article, 2) + 4);
-    unsigned n = ArrayCount(a), i, best = 0;
-    unsigned long sum = 0, most = 0, first = 0;
-    for (i = 0; i < n; i++) {
-        Mem e = ArrayElem(a, i);
-        if (i && W(e, 8) != W(ArrayElem(a, i - 1), 8)) sum = 0;
-        sum += D(e, 0);
-        if (!W(e, 8)) first = sum;
-        if (sum > most) { most = sum; best = W(e, 8); }
-    }
-    return first > 200 ? 0 : best;
-}
-
-/* ---- Textbereiche ---- */
-
-/* Jede Spalte jeder Seite ist ein Bereich (Region), den man in
- * GeoWrite verschieben kann. Word und ODT kennen nur Raender und
- * Spalten. Darum:
- * - Die Seitenraender richten sich nach den Bereichen.
- * - Weicht eine Seite ab, haelt ein unsichtbares Rechteck den Rest frei.
- * - Ein weiterer Bereich auf derselben Seite wird zum Textrahmen, wenn
- *   sein Text mit einem Absatz beginnt und endet. */
-typedef struct { size_t start, len; int page; double x, y, w, h; } Region;
-
-static int IsBreak(char c) { return c == 0x0b || c == 0x0c; }
-static int BreakAt(const DocPart *p, size_t pos)
-{
-    return pos && pos <= p->len && IsBreak(p->text[pos - 1]);
-}
-static int ParaAt(const DocPart *p, size_t pos)     /* beginnt dort ein Absatz? */
-{
-    return !pos || pos >= p->len || IsBreak(p->text[pos - 1]) || p->text[pos - 1] == '\r';
-}
-/* Text von..bis aus den Laeufen von p nehmen, wahlweise nach q */
-static void CutRuns(DocPart *p, size_t from, size_t to, DocPart *q)
-{
-    DocRun *r = 0;
-    size_t n = 0, cap = 0, i;
-    for (i = 0; i < p->runs; i++) {
-        DocRun a = p->run[i], x;
-        size_t end = a.pos + a.len, s, e;
-        s = a.pos > from ? a.pos : from; e = end < to ? end : to;
-        r = Grow(r, &cap, n + 2, sizeof *r);
-        if (s >= e) { r[n++] = a; continue; }
-        if (q) {
-            x = a; x.pos = q->len; x.len = e - s;
-            q->text = Grow(q->text, &q->cap, q->len + x.len + 1, 1);
-            memcpy(q->text + q->len, p->text + s, x.len);
-            q->len += x.len;
-            q->run = Grow(q->run, &q->runCap, q->runs + 1, sizeof x);
-            q->run[q->runs++] = x;
-        }
-        if (s > a.pos) { x = a; x.len = s - a.pos; r[n++] = x; }
-        if (e < end) { x = a; x.pos = e; x.len = end - e; r[n++] = x; }
-    }
-    free(p->run);
-    p->run = r; p->runs = n; p->runCap = cap;
-}
-
-static void Spacer(ShCtx *c, int page, double x, double y, double w, double h)
-{
-    GwShape *s = NewShape(c, GWS_SPACER);
-    s->page = page; s->x = x; s->y = y; s->w = w; s->h = h; s->wrap = 1;
-}
-
-static void Layout(Doc *d, Mem article)
-{
-    DocPart *body = &d->part[GW_BODY];
-    ShapeList *l = &d->shape[1];
-    Mem a = Chunk(article, W(article, 2) + 4);
-    unsigned n = ArrayCount(a), i;
-    int pages = 0, last = -1, k, multi = 0;
-    size_t pos = 0, j, *begin;
-    double W0 = d->page.w, H0 = d->page.h, L = 1e9, T = 1e9, R = 1e9, B0 = 1e9, bot;
-    Region *r;
-    ShCtx c;
-    memset(&c, 0, sizeof c);
-    c.d = d; c.part = GW_BODY;
-    if (W0 < 1 || H0 < 1 || n > 20000) n = 0;
-    r = calloc(n + 1, sizeof *r);
-    if (!r) return;
-    for (i = 0; i < n; i++) {           /* VisLargeTextRegionArrayElement */
-        Mem e = ArrayElem(a, i);
-        double y = (double)(int)D(e, 14);
-        r[i].start = pos;
-        r[i].len = D(e, 0);
-        if (r[i].len > body->len - pos) r[i].len = body->len - pos;
-        pos += r[i].len;
-        r[i].page = y > 0 ? (int)(y / H0) : 0;
-        if (r[i].page > 5000) r[i].page = 5000;
-        r[i].x = (double)(int)D(e, 10); r[i].y = y - r[i].page * H0;
-        r[i].w = W(e, 18); r[i].h = W(e, 20);
-        if (r[i].len && r[i].page > last) last = r[i].page;
-    }
-    pages = last + 1;
-    for (j = 0; j < l->n; j++) if (l->s[j].page + 1 > pages) pages = l->s[j].page + 1;
-    if (pages < 1) pages = 1;
-    /* Bereiche, die Seite 0 und groesser sind, muessen aufsteigen */
-    for (i = 1; i < n; i++) if (r[i].page < r[i - 1].page) n = i;
-    begin = calloc((size_t)pages + 1, sizeof *begin);
-    if (!begin) { free(r); return; }
-
-    if (d->page.cols <= 1) {
-        /* weitere Bereiche derselben Seite in Textrahmen verwandeln */
-        for (i = 1; i < n; i++) {
-            size_t s = r[i].start, e = s + r[i].len, from = s, to = e;
-            int more = i + 1 < n && r[i + 1].page == r[i].page;
-            GwShape *f;
-            if (r[i].page != r[i - 1].page || !r[i].len || !ParaAt(body, s) || !ParaAt(body, e) ||
-                d->parts >= DOC_PARTS) continue;
-            if (IsBreak(body->text[e - 1]) && e < body->len && !more) to--;
-            else if (s && IsBreak(body->text[s - 1]) && (more || e >= body->len)) from--;
-            c.group = 0;
-            f = NewShape(&c, GWS_TEXT);
-            f->page = r[i].page; f->x = r[i].x; f->y = r[i].y; f->w = r[i].w; f->h = r[i].h;
-            f->text = d->parts;
-            if (to > s) {
-                size_t x = IsBreak(body->text[to - 1]) ? to - 1 : to;
-                CutRuns(body, s, x, &d->part[d->parts]);
-            }
-            d->parts++;
-            /* den Umbruch vor oder hinter dem Bereich ebenfalls */
-            CutRuns(body, from, to, 0);
-            if (to < e && from == s && s && IsBreak(body->text[s - 1])) CutRuns(body, s - 1, s, 0);
-            FirstLine(d, f);
-            r[i].len = 0;
-        }
-    } else multi = 1;
-
-    /* Raender aus den Bereichen; Seiten fast ohne Text zaehlen nicht */
-    for (k = 0; k < 2 && L > 1e8; k++) for (i = 0; i < n; i++) {
-        if (!multi && i && r[i].page == r[i - 1].page) continue;
-        if (!k && !multi && r[i].len <= 5) continue;
-        if (r[i].w < 18 || r[i].x < 0 || r[i].x + r[i].w > W0) continue;
-        if (r[i].x < L) L = r[i].x;
-        if (r[i].y < T) T = r[i].y;
-        if (W0 - r[i].x - r[i].w < R) R = W0 - r[i].x - r[i].w;
-        if (H0 - r[i].y - r[i].h < B0) B0 = H0 - r[i].y - r[i].h;
-    }
-    if (L < 1e8) {
-        bot = d->page.bottom / 8.0;
-        if (B0 < 0) B0 = 0;
-        if (fabs(L - d->page.left / 8.0) > 1) d->page.left = (gwWord)(L * 8);
-        if (fabs(R - d->page.right / 8.0) > 1) d->page.right = (gwWord)(R * 8);
-        if (fabs(T - d->page.top / 8.0) > 1) d->page.top = (gwWord)(T * 8);
-        if (B0 < bot - 1) d->page.bottom = (gwWord)(B0 * 8);
-        c.group = 0;
-        for (i = 0; i < n; i++) {
-            const Region *q = &r[i];
-            if ((!multi && i && q->page == q[-1].page) || q->len <= 5) continue;
-            if (q->y - T > 6)
-                Spacer(&c, q->page, multi ? q->x : L, T, multi ? q->w : W0 - L - R, q->y - T);
-            /* nach unten, wenn der Text in den naechsten Bereich weiterlaeuft */
-            if (i + 1 < n && r[i + 1].len && !BreakAt(body, r[i + 1].start) && H0 - d->page.bottom / 8.0 - q->y - q->h > 6)
-                Spacer(&c, q->page, multi ? q->x : L, q->y + q->h, multi ? q->w : W0 - L - R,
-                       H0 - d->page.bottom / 8.0 - q->y - q->h);
-            if (multi) continue;
-            if (q->x - L > 6) Spacer(&c, q->page, L, q->y, q->x - L, q->h);
-            if (W0 - R - q->x - q->w > 6)
-                Spacer(&c, q->page, q->x + q->w, q->y, W0 - R - q->x - q->w, q->h);
+    static const double identity[6] = {1, 0, 0, 1, 0, 0};
+    Mem mapBlock = GetVMBlock(&doc->file, doc->file.mapBlock),
+        block = GetVMBlock(&doc->file, bodyBlock), body;
+    ShapeList *list = &doc->shapes[whichPart == GW_BODY];
+    unsigned firstChild;
+    size_t index, kept;
+    ShapeReader reader;
+    memset(&reader, 0, sizeof reader);
+    reader.doc = doc;
+    reader.part = whichPart;
+    reader.areaAttrs = GetVMBlock(&doc->file, GetWord(mapBlock, MBH_areaAttrElements));
+    reader.areaAttrs = GetChunk(reader.areaAttrs, GetWord(reader.areaAttrs, LMBH_offset));
+    reader.lineAttrs = GetVMBlock(&doc->file, GetWord(mapBlock, MBH_lineAttrElements));
+    reader.lineAttrs = GetChunk(reader.lineAttrs, GetWord(reader.lineAttrs, LMBH_offset));
+    body = GetChunk(block, GetWord(block, LMBH_offset) + 2);
+    firstChild = GetWord(body, OBJ_part) + GBI_firstChild;
+    if (!body.size || !doc->page.height) return;
+    ReadObjects(&reader, GetWord(body, firstChild),
+                GetRefBlock(body, firstChild, bodyBlock), identity, 0);
+    for (index = kept = 0; index < list->count; index++) {
+        GwShape *shape = &list->shapes[index];
+        int stepNo, coordNo,
+            sane = IsSane(shape->x) && IsSane(shape->y) && IsSane(shape->width) &&
+                   IsSane(shape->height);
+        for (stepNo = 0; stepNo < shape->stepCount; stepNo++)
+            for (coordNo = 0; coordNo < 6; coordNo++)
+                sane &= IsSane(shape->steps[stepNo].coord[coordNo]);
+        if (sane)
+            list->shapes[kept++] = *shape;
+        else {
+            free(shape->steps);
+            doc->objectsMissing = 1;
         }
     }
-
-    /* Textanfang jeder Seite; Seiten ohne Text am Ende bekommen einen
-     * Seitenumbruch, damit ihre Zeichnungen einen Platz haben */
-    for (k = pages - 1, i = n; k >= 0; k--) {
-        begin[k] = k == pages - 1 ? body->len : begin[k + 1];
-        while (i && r[i - 1].page >= k) { i--; if (r[i].page == k && r[i].len) begin[k] = r[i].start; }
-    }
-    begin[0] = 0;
-    if (last < 0) last = 0;
-    for (k = last + 1; k < pages; k++) {
-        DocRun x;
-        memset(&x, 0, sizeof x);
-        x.gr = GW_NONE; x.pos = body->len; x.len = 1;
-        x.ch = body->runs ? body->run[body->runs - 1].ch : AddChar(d, NewChar());
-        x.pa = body->runs ? body->run[body->runs - 1].pa : AddPara(d, NewPara());
-        body->text = Grow(body->text, &body->cap, body->len + 2, 1);
-        body->text[body->len++] = 0x0b;
-        body->run = Grow(body->run, &body->runCap, body->runs + 1, sizeof x);
-        body->run[body->runs++] = x;
-        begin[k] = body->len;
-    }
-    begin[pages] = body->len + 1;
-
-    /* Anker: erster Absatz, der auf der Seite beginnt, sonst der
-     * letzte davor. Gesucht wird nur in dem Text, der uebrig ist. */
-    {
-        size_t *at = calloc((size_t)pages, sizeof *at), prev = 0;
-        char was = '\r';
-        k = 0;
-        for (i = 0; at && i <= body->runs; i++) {
-            size_t from = i < body->runs ? body->run[i].pos : body->len;
-            size_t len = i < body->runs ? body->run[i].len : (size_t)IsBreak(was);
-            for (j = 0; j < len; j++) {
-                size_t p = from + j;
-                if (was == '\r' || IsBreak(was)) {
-                    while (k < pages && p >= begin[k + 1]) { at[k] = at[k] ? at[k] - 1 : prev; k++; }
-                    if (k < pages && p >= begin[k] && !at[k]) at[k] = p + 1;
-                    prev = p;
-                }
-                was = p < body->len ? body->text[p] : 0;
-            }
-        }
-        for (; at && k < pages; k++) at[k] = at[k] ? at[k] - 1 : prev;
-        for (j = 0; at && j < l->n; j++) l->s[j].anchor = (unsigned long)at[l->s[j].page];
-        free(at);
-        SortShapes(l);
-    }
-    free(begin);
-    free(r);
+    list->count = kept;
 }
+
+#include "gwlayout.c"
