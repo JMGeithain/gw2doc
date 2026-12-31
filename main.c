@@ -27,7 +27,7 @@
 #include <shellapi.h>
 #endif
 
-#define VERSION "1.1"
+#define VERSION "1.2"
 #ifdef _WIN32
 #define SEP "\\"
 #else

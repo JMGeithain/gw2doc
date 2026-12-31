@@ -23,6 +23,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 #include "gwfile.h"
 #include "gwutil.c"
 #include "geosoffs.h"
@@ -458,6 +460,84 @@ static gwWord ReadPara2(Doc *doc, unsigned block, unsigned token)
     return AddPara(doc, format);
 }
 
+/* ---- Datum und Uhrzeit ---- */
+
+/* PC-Zeit in Ortszeit umrechnen und packen wie GEOS */
+static GwStamp ToStamp(time_t seconds)
+{
+    GwStamp stamp = {0, 0};
+    const struct tm *local = localtime(&seconds);
+    if (!local || local->tm_year < 80 || local->tm_year > 207) return stamp;
+    stamp.date =
+        (gwWord)((local->tm_year - 80) << 9 | (local->tm_mon + 1) << 5 | local->tm_mday);
+    stamp.time = (gwWord)(local->tm_hour << 11 | local->tm_min << 5 | local->tm_sec / 2);
+    return stamp;
+}
+
+/* wann die Datei zuletzt geaendert wurde */
+static GwStamp ReadFileTime(FILE *stream)
+{
+    struct stat info;
+    GwStamp unknown = {0, 0};
+    return fstat(fileno(stream), &info) ? unknown : ToStamp(info.st_mtime);
+}
+
+/* Zeitpunkt als deutscher Text, format wie DateTimeFormat; Umlaute im
+ * GEOS-Zeichensatz (8A = ae) */
+static void FormatStamp(char *text, unsigned format, const GwStamp *stamp)
+{
+    static const char *const months[] = {"Januar",
+                                         "Februar",
+                                         "M\x8A"
+                                         "rz",
+                                         "April",
+                                         "Mai",
+                                         "Juni",
+                                         "Juli",
+                                         "August",
+                                         "September",
+                                         "Oktober",
+                                         "November",
+                                         "Dezember"};
+    static const char *const weekdays[] = {"Sonntag",  "Montag",     "Dienstag",
+                                           "Mittwoch", "Donnerstag", "Freitag",
+                                           "Samstag"};
+    static const char monthShift[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+    unsigned year = 1980 + (stamp->date >> 9), month = stamp->date >> 5 & 15,
+             day = stamp->date & 31, hour = stamp->time >> 11,
+             minute = stamp->time >> 5 & 63, second = (stamp->time & 31) * 2, shifted;
+    const char *monthName, *weekday;
+    text[0] = 0;
+    if (!stamp->date || month < 1 || month > 12) return;
+    monthName = months[month - 1];
+    shifted = year - (month < 3); /* Wochentag nach Sakamoto */
+    weekday = weekdays[(shifted + shifted / 4 - shifted / 100 + shifted / 400 +
+                        monthShift[month - 1] + day) %
+                       7];
+    switch (format) {
+    case 0:
+    case 1: sprintf(text, "%s, %u. %s %u", weekday, day, monthName, year); break;
+    case 2:
+    case 3: sprintf(text, "%u. %s %u", day, monthName, year); break;
+    case 6: sprintf(text, "%s, %u. %s", weekday, day, monthName); break;
+    case 7: sprintf(text, "%u. %s", day, monthName); break;
+    case 8: sprintf(text, "%02u.%02u.", day, month); break;
+    case 9: sprintf(text, "%s %u", monthName, year); break;
+    case 10: sprintf(text, "%02u.%u", month, year); break;
+    case 11: sprintf(text, "%u", year); break;
+    case 12: strcpy(text, monthName); break;
+    case 13: sprintf(text, "%u", day); break;
+    case 14: strcpy(text, weekday); break;
+    case 15:
+    case 19: sprintf(text, "%02u:%02u:%02u", hour, minute, second); break;
+    case 16:
+    case 20: sprintf(text, "%02u:%02u", hour, minute); break;
+    case 17: sprintf(text, "%02u", hour); break;
+    case 18: sprintf(text, "%02u:%02u", minute, second); break;
+    default: sprintf(text, "%02u.%02u.%u", day, month, year);
+    }
+}
+
 /* Bild oder Feld im Text (VisTextGraphic) lesen */
 static gwWord ReadGraphic2(Doc *doc, unsigned block, unsigned token)
 {
@@ -492,16 +572,16 @@ static gwWord ReadGraphic2(Doc *doc, unsigned block, unsigned token)
         if (type < 9 && fieldKinds[type] >= 0)
             graphic.info.field = (gwByte)fieldKinds[type];
         else if (type == 9) { /* festes Datum */
-            unsigned dateWord = GetWord(data, 6), timeWord = GetWord(data, 8);
             graphic.info.kind = GWG_TEXT;
-            if (graphic.info.format >= 15)
-                sprintf(graphic.info.text, "%02u:%02u", timeWord >> 11 & 31,
-                        timeWord >> 5 & 63);
-            else
-                sprintf(graphic.info.text, "%02u.%02u.%u", dateWord & 31,
-                        dateWord >> 5 & 15, 1980 + (dateWord >> 9));
+            graphic.info.stamp.date = (gwWord)GetWord(data, 6);
+            graphic.info.stamp.time = (gwWord)GetWord(data, 8);
         } else
             return GW_NONE;
+        if (type == 6) graphic.info.stamp = doc->page.created;
+        if (type == 7) graphic.info.stamp = doc->page.modified;
+        if (type == 8) graphic.info.stamp = ToStamp(time(0));
+        if (type >= 6)
+            FormatStamp(graphic.info.text, graphic.info.format, &graphic.info.stamp);
     }
     return AddGraphic(doc, &graphic);
 }
@@ -723,6 +803,10 @@ static int Read2(Doc *doc)
     if (map.size < MBH_SIZE) return DOC_EBAD;
     page->width = (gwWord)GetWord(map, MBH_pageWidth);
     page->height = (gwWord)GetWord(map, MBH_pageHeight);
+    if (GetWord(map, MBH_revisionStamp)) {
+        page->modified.date = (gwWord)GetWord(map, MBH_revisionStamp);
+        page->modified.time = (gwWord)GetWord(map, MBH_revisionStamp + 2);
+    }
     /* Section- und Article-Tabelle sind die ersten beiden Chunks */
     sections = GetChunk(map, firstChunk);
     section = ArrayElem(sections, 0);
@@ -1002,9 +1086,11 @@ int DocOpen(Doc *doc, const char *path)
     long size;
     int result, partNo;
     size_t vmHeader, tokenOffset;
+    GwStamp fileTime;
     memset(doc, 0, sizeof *doc);
     doc->partCount = 3;
     if (!stream) return DOC_ENOFILE;
+    fileTime = ReadFileTime(stream);
     fseek(stream, 0, SEEK_END);
     size = ftell(stream);
     rewind(stream);
@@ -1041,6 +1127,13 @@ int DocOpen(Doc *doc, const char *path)
         GetWord(wholeFile, file->header) != VM_HDR_SIG)
         return DOC_EBAD;
     file->mapBlock = GetWord(wholeFile, file->header + VMH_mapBlock);
+    /* Datum der Datei; ab GEOS 2 steht das Erstellungsdatum im Dateikopf
+     * und das der letzten Aenderung im Dokument (Read2) */
+    doc->page.created = doc->page.modified = fileTime;
+    if (!file->isOld && GetWord(wholeFile, GFH_created)) {
+        doc->page.created.date = (gwWord)GetWord(wholeFile, GFH_created);
+        doc->page.created.time = (gwWord)GetWord(wholeFile, GFH_created + 2);
+    }
     result = file->isOld ? Read1(doc) : Read2(doc);
     if (result) return result;
     if (doc->page.width < 36 || doc->page.height < 36) {

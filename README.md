@@ -34,6 +34,8 @@ Ohne Angaben öffnet sich ein Auswahlfenster (zenity oder kdialog).
 Text, Schrift samt Zeichenbreite, Farben, Absatzformate, Tabstopps,
 Rahmen, Spalten, Umbrüche, Seitenformat, Kopf- und Fußzeile,
 Seitenzahl und Datum, Bilder im Text.
+Datumsfelder zeigen das Datum aus dem Dokument; Word und LibreOffice
+finden es auch in den Dateieigenschaften.
 
 Aus GEOS 2.x und neuer außerdem alles, was frei auf der Seite liegt:
 Linien, Rechtecke, Ellipsen, Bögen, Kurven, Verläufe, Pfeile, Gruppen,

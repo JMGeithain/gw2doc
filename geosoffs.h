@@ -13,6 +13,9 @@
 #ifndef GEOSOFFS_H
 #define GEOSOFFS_H
 
+/* GeosFileHeader (Internal/fileStr.def), ab GEOS 2 */
+enum { GFH_created = 200 };
+
 /* ---- Grundlagen: VM-Dateien, LMem-Heaps, ChunkArrays ---- */
 
 /* VMFileHeader (vm.def), steht direkt hinter dem GEOS-Dateikopf */
@@ -126,6 +129,7 @@ enum {
     MBH_grobjBlock = 0x22,
     MBH_pageWidth = 0x28,
     MBH_pageHeight = 0x2a,
+    MBH_revisionStamp = 0x44, /* zuletzt gespeichert */
     MBH_SIZE = 0x64
 };
 /* SectionArrayElement */
